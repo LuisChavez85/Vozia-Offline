@@ -1,4 +1,4 @@
-export type BookFormat = 'audiobook' | 'pdf' | 'epub' | 'txt';
+export type BookFormat = 'audiobook' | 'pdf' | 'epub' | 'doc' | 'txt';
 export type AudienceRating = 'adult' | 'kids';
 export type VoiceGender = 'female' | 'male';
 export type VoiceId =
@@ -9,14 +9,19 @@ export type VoiceId =
   | 'Valentina'
   | 'Camila'
   | 'Mariana'
+  | 'Alba'
+  | 'Esther'
+  | 'Angelina'
   | 'Puck'
   | 'Fenrir'
   | 'Victor'
   | 'Alvaro'
   | 'Nicolas'
   | 'Emilio'
-  | 'Gabriel';
-export type VoiceEngine = 'local' | 'gemini';
+  | 'Gabriel'
+  | 'Bruno'
+  | 'Rodrigo'
+  | 'Martin';
 export type NarrationStyle = 'literaria' | 'serena' | 'expresiva';
 export type AppView = 'home' | 'library' | 'series' | 'reader' | 'wishlist';
 export type ProfileMode = 'adult' | 'kids';
@@ -32,7 +37,7 @@ export interface VoiceOption {
 }
 
 export const VOICE_OPTIONS: VoiceOption[] = [
-  // === 7 VOCES FEMENINAS ===
+  // === 10 VOCES FEMENINAS ===
   {
     id: 'Kore',
     name: 'Clara',
@@ -50,12 +55,44 @@ export const VOICE_OPTIONS: VoiceOption[] = [
     description: 'Voz neuronal de alta definición (es-AR). Cercana, íntima y fluida para relatos largos.',
   },
   {
+    id: 'Camila',
+    name: 'Camila',
+    gender: 'female',
+    accent: 'Colombia',
+    tone: 'Suave y natural',
+    description: 'Cadencia amable y limpia (es-CO), cómoda para escuchar durante horas sin fatiga.',
+  },
+  {
+    id: 'Alba',
+    name: 'Alba',
+    gender: 'female',
+    accent: 'España',
+    tone: 'Íntima · Audiolibro',
+    description: 'Voz cálida entrenada para novela larga (es-ES), gran rango expresivo y dicción cuidada.',
+  },
+  {
     id: 'Lucia',
     name: 'Lucía',
     gender: 'female',
     accent: 'España',
     tone: 'Muy expresiva',
     description: 'Entonación viva y natural (es-ES) con gran rango melódico para ficción y diálogo.',
+  },
+  {
+    id: 'Esther',
+    name: 'Esther',
+    gender: 'female',
+    accent: 'España',
+    tone: 'Expresiva · Serena',
+    description: 'Narración pausada y rica en matices (es-ES), ideal para lectura literaria sin prisa.',
+  },
+  {
+    id: 'Angelina',
+    name: 'Angelina',
+    gender: 'female',
+    accent: 'España',
+    tone: 'Clara · Luminosa',
+    description: 'Timbre brillante y ágil (es-ES) con excelente articulación y ritmo fluido.',
   },
   {
     id: 'Elena',
@@ -74,14 +111,6 @@ export const VOICE_OPTIONS: VoiceOption[] = [
     description: 'Contralto expresivo (es-AR) con matices profundos ideal para crónica y literatura.',
   },
   {
-    id: 'Camila',
-    name: 'Camila',
-    gender: 'female',
-    accent: 'Colombia',
-    tone: 'Suave y natural',
-    description: 'Cadencia amable y limpia (es-CO), cómoda para escuchar durante horas sin fatiga.',
-  },
-  {
     id: 'Mariana',
     name: 'Mariana',
     gender: 'female',
@@ -90,7 +119,7 @@ export const VOICE_OPTIONS: VoiceOption[] = [
     description: 'Voz neuronal mexicana (es-MX) fresca y precisa para ensayo, estudio y lectura diaria.',
   },
 
-  // === 7 VOCES MASCULINAS ===
+  // === 10 VOCES MASCULINAS ===
   {
     id: 'Puck',
     name: 'Diego',
@@ -100,12 +129,36 @@ export const VOICE_OPTIONS: VoiceOption[] = [
     description: 'Entonación equilibrada y expresiva (es-ES) para no ficción, noticias y lectura fluida.',
   },
   {
-    id: 'Fenrir',
-    name: 'Tomás',
+    id: 'Nicolas',
+    name: 'Nicolás',
+    gender: 'male',
+    accent: 'Colombia',
+    tone: 'Grave y profunda',
+    description: 'Voz masculina colombiana (es-CO) de tono profundo, sobria y reposada.',
+  },
+  {
+    id: 'Bruno',
+    name: 'Bruno',
     gender: 'male',
     accent: 'España',
-    tone: 'Serena y firme',
-    description: 'Dicción pausada con carácter (es-ES), muy natural en historia y clásicos.',
+    tone: 'Cercana · Natural',
+    description: 'Voz conversacional entrenada para audiolibro (es-ES), relajada y nada robótica.',
+  },
+  {
+    id: 'Rodrigo',
+    name: 'Rodrigo',
+    gender: 'male',
+    accent: 'España',
+    tone: 'Madura · Cálida',
+    description: 'Timbre maduro y sereno de alta calidad (es-ES), ideal para ensayo y liderazgo.',
+  },
+  {
+    id: 'Martin',
+    name: 'Martín',
+    gender: 'male',
+    accent: 'España',
+    tone: 'Documental · Grave',
+    description: 'Voz profunda y pausada estilo documental (es-ES) para historia y ciencia.',
   },
   {
     id: 'Victor',
@@ -116,20 +169,20 @@ export const VOICE_OPTIONS: VoiceOption[] = [
     description: 'Timbre grave y envolvente (es-ES) con gran naturalidad para cartas y narrativa.',
   },
   {
+    id: 'Fenrir',
+    name: 'Tomás',
+    gender: 'male',
+    accent: 'España',
+    tone: 'Serena y firme',
+    description: 'Dicción pausada con carácter (es-ES), muy natural en historia y clásicos.',
+  },
+  {
     id: 'Alvaro',
     name: 'Álvaro',
     gender: 'male',
     accent: 'España',
     tone: 'Alta · Sobria',
     description: 'Modelo neuronal de alta definición (es-ES) con lectura nítida y ritmo constante.',
-  },
-  {
-    id: 'Nicolas',
-    name: 'Nicolás',
-    gender: 'male',
-    accent: 'Colombia',
-    tone: 'Grave y profunda',
-    description: 'Voz masculina colombiana (es-CO) de tono profundo, sobria y reposada.',
   },
   {
     id: 'Emilio',
@@ -239,8 +292,6 @@ export interface ReaderSettings {
   narrationStyle: NarrationStyle;
   playbackRate: number;
   autoScroll: boolean;
-  preferOriginalPdf: boolean;
-  voiceEngine: VoiceEngine;
 }
 
 export interface SeriesGroup {

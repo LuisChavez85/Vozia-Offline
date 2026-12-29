@@ -6,7 +6,6 @@ interface BookCoverProps {
   book: BookItem;
   className?: string;
   showTitleOnFallback?: boolean;
-  priority?: boolean;
 }
 
 export function BookCover({
@@ -41,6 +40,22 @@ export function BookCover({
 
   const accent = book.coverAccent || '#1B4332';
 
+  if (!showTitleOnFallback) {
+    return (
+      <div
+        className={`relative aspect-[3/4] overflow-hidden cover-spine-shadow flex items-center justify-center text-[#F5F1E8] ${className}`}
+        style={{ backgroundColor: accent }}
+        aria-hidden="true"
+      >
+        <div className="pointer-events-none absolute inset-0 bg-gradient-to-br from-white/10 via-transparent to-black/30" />
+        <div className="pointer-events-none absolute inset-1 border border-[#F5F1E8]/30" />
+        <span className="relative z-10 font-display text-lg font-semibold leading-none">
+          {book.title.trim().charAt(0).toUpperCase() || 'F'}
+        </span>
+      </div>
+    );
+  }
+
   return (
     <div
       className={`relative aspect-[3/4] overflow-hidden cover-spine-shadow flex flex-col justify-between p-5 text-[#F5F1E8] ${className}`}
@@ -57,13 +72,11 @@ export function BookCover({
       <div className="relative z-10 text-[11px] tracking-[0.18em] uppercase text-[#F5F1E8]/75 font-sans">
         {getFormatLabel(book.format)}
       </div>
-      {showTitleOnFallback && (
-        <div className="relative z-10 my-auto py-2">
-          <h4 className="font-display text-xl sm:text-2xl font-semibold leading-tight tracking-tight text-balance">
-            {book.title}
-          </h4>
-        </div>
-      )}
+      <div className="relative z-10 my-auto py-2">
+        <h4 className="font-display text-xl sm:text-2xl font-semibold leading-tight tracking-tight text-balance">
+          {book.title}
+        </h4>
+      </div>
       <div className="relative z-10 pt-2 border-t border-[#F5F1E8]/20">
         <p className="font-book italic text-xs sm:text-sm text-[#F5F1E8]/85 truncate">
           {book.author}

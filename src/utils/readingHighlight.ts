@@ -114,16 +114,3 @@ export function getActiveSentenceIndex(
   }
   return windows.length - 1;
 }
-
-export function getSentenceIndexFromCharIndex(
-  sentences: string[],
-  charIndex: number
-): number {
-  if (sentences.length <= 1) return 0;
-  let cursor = 0;
-  for (let i = 0; i < sentences.length; i++) {
-    cursor += sentences[i].length + 1;
-    if (charIndex < cursor) return i;
-  }
-  return sentences.length - 1;
-}

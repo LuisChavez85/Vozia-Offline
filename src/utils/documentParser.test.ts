@@ -71,3 +71,64 @@ test('parsePlainTextContent splits markdown and chapter headings cleanly', () =>
   assert.equal(parsed.chapters[0].title, 'Capítulo 1: Llegada');
   assert.equal(parsed.chapters[1].title, 'Capítulo 2: Partida');
 });
+
+test('validateEpubZipSafety blocks excessive entries and oversized XHTML', async () => {
+  const { validateEpubZipSafety } = await import('./documentParser');
+  const zip = new JSZip();
+  zip.file('OEBPS/ch1.xhtml', '<html><body>' + 'a'.repeat(500) + '</body></html>');
+  zip.file('OEBPS/ch2.xhtml', '<html><body>hola</body></html>');
+  const loaded = await JSZip.loadAsync(await zip.generateAsync({ type: 'uint8array' }));
+
+  assert.throws(
+    () =>
+      validateEpubZipSafety(loaded, {
+        maxEntries: 1,
+        maxUncompressedBytes: 1024 * 1024,
+        maxEntryTextBytes: 1024 * 1024,
+      }),
+    /demasiados elementos/i
+  );
+
+  assert.throws(
+    () =>
+      validateEpubZipSafety(loaded, {
+        maxEntries: 100,
+        maxUncompressedBytes: 1024 * 1024,
+        maxEntryTextBytes: 100,
+      }),
+    /demasiado grande/i
+  );
+});
+
+test('parseDocxBytes extracts metadata, splits headings into chapters, and ignores deleted changes', async () => {
+  const { parseDocxBytes, detectDocumentKind, stripRtfToText } = await import('./documentParser');
+  const zip = new JSZip();
+  zip.file(
+    'docProps/core.xml',
+    `<?xml version="1.0"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Informe Editorial</dc:title><dc:creator>Luis Gómez</dc:creator></cp:coreProperties>`
+  );
+  zip.file(
+    'word/document.xml',
+    `<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+      <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Introducción</w:t></w:r></w:p>
+      <w:p><w:r><w:t>Primer párrafo del documento Word </w:t></w:r><w:del><w:r><w:delText>borrado</w:delText></w:r></w:del><w:r><w:t>con acentos &amp; comillas.</w:t></w:r></w:p>
+      <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Conclusión</w:t></w:r></w:p>
+      <w:p><w:r><w:t>Cierre final listo para escucharse en voz alta.</w:t></w:r></w:p>
+    </w:body></w:document>`
+  );
+
+  const buf = await zip.generateAsync({ type: 'uint8array' });
+  const parsed = await parseDocxBytes(buf, 'informe.docx');
+
+  assert.equal(parsed.format, 'doc');
+  assert.equal(parsed.title, 'Informe Editorial');
+  assert.equal(parsed.author, 'Luis Gómez');
+  assert.equal(parsed.chapters.length, 2);
+  assert.equal(parsed.chapters[0].title, 'Introducción');
+  assert.equal(parsed.chapters[0].paragraphs[0], 'Primer párrafo del documento Word con acentos & comillas.');
+  assert.equal(parsed.chapters[1].title, 'Conclusión');
+
+  assert.equal(detectDocumentKind({ name: 'acta.doc', type: 'application/msword' } as File), 'doc');
+  assert.equal(detectDocumentKind({ name: 'libro.docx', type: '' } as File), 'docx');
+  assert.match(stripRtfToText('{\\rtf1\\ansi Hola \\par Mundo.}'), /Hola[\s\S]*Mundo\./);
+});

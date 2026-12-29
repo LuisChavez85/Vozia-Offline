@@ -5,16 +5,24 @@ import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
 import multer from 'multer';
-import JSZip from 'jszip';
 import { extractText, getMeta } from 'unpdf';
 import { GoogleGenAI } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
+import { createRateLimiter, pruneDiskCache } from './server/audioQueue';
 import {
   ALLOWED_PIPER_VOICE_IDS,
   getPiperVoicesStatus,
-  resolveGeminiVoice,
-  synthesizeWithPiper,
+  synthesizeWithPiperBuffer,
 } from './server/piperTts';
+import {
+  normalizeParagraphsForNarration,
+  parseDocxBytes,
+  parseEpubBytes,
+  parsePlainTextContent,
+  stripHtmlToParagraphs,
+  stripRtfToText,
+} from './src/utils/documentParser';
+import WordExtractor from 'word-extractor';
 
 dotenv.config();
 
@@ -22,22 +30,11 @@ const PORT = Number(process.env.PORT) || 3000;
 const app = express();
 app.use(express.json({ limit: '2mb' }));
 
-// Module-scope Gemini clients (per SDK guidelines)
+// Module-scope Gemini client (per SDK guidelines, used for /api/summarize)
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
   httpOptions: {
     headers: { 'User-Agent': 'aistudio-build' },
-  },
-});
-
-// Dedicated v1beta client required for gemini-3.8-flash-lite-tts
-// Fail fast (no 32s exponential retries) so rate limits surface immediately.
-const audioAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: 'v1beta',
-  httpOptions: {
-    headers: { 'User-Agent': 'aistudio-build' },
-    timeout: 12000,
   },
 });
 
@@ -51,41 +48,28 @@ const ALLOWED_STYLES: Record<string, string> = {
     'Interpretación narrativa expresiva y cercana, diferenciando matices emocionales sin exagerar, dicción impecable.',
 };
 
-// Bounded in-memory LRU + tmpdir disk cache for synthesized narration clips
-const TTS_CACHE_MAX = 80;
+// Bounded in-memory LRU (bytes + count) + LRU-pruned tmpdir disk cache for synthesized WAV clips
+const TTS_CACHE_MAX_FILES = 80;
+const TTS_CACHE_MAX_BYTES = 20 * 1024 * 1024;
+const TTS_DISK_MAX_FILES = 180;
+const TTS_DISK_MAX_BYTES = 40 * 1024 * 1024;
 const TTS_DISK_DIR = path.join(os.tmpdir(), 'folio-tts-cache');
-const ttsCache = new Map<string, { audioBase64: string; mimeType: string }>();
-const ttsInFlight = new Map<string, Promise<{ audioBase64: string; mimeType: string }>>();
+const ttsCache = new Map<string, { wavBuffer: Buffer; mimeType: string }>();
+let ttsCacheBytes = 0;
 
-interface TtsQuotaCooldown {
-  until: number;
-  isDailyLimit: boolean;
-  retryLabel: string;
-  errorMessage: string;
+interface InFlightTtsJob {
+  promise: Promise<{ wavBuffer: Buffer; mimeType: string }>;
+  controller: AbortController;
+  waiters: number;
 }
-let ttsQuotaCooldown: TtsQuotaCooldown | null = null;
+const ttsInFlight = new Map<string, InFlightTtsJob>();
+const ttsRateLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 90 });
 
 try {
   fs.mkdirSync(TTS_DISK_DIR, { recursive: true });
+  pruneDiskCache(TTS_DISK_DIR, TTS_DISK_MAX_BYTES, TTS_DISK_MAX_FILES);
 } catch {
   // Optional disk cache
-}
-
-function parseRetrySeconds(message: string): number {
-  const m = message.match(/retry in\s*(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+(?:\.\d+)?)s)?/i);
-  if (!m) return 60;
-  const h = m[1] ? Number(m[1]) : 0;
-  const min = m[2] ? Number(m[2]) : 0;
-  const s = m[3] ? Math.ceil(Number(m[3])) : 0;
-  return Math.max(10, h * 3600 + min * 60 + s);
-}
-
-function formatWaitLabel(seconds: number): string {
-  if (seconds < 60) return `${Math.max(1, Math.round(seconds))} s`;
-  if (seconds < 3600) return `${Math.ceil(seconds / 60)} min`;
-  const h = Math.floor(seconds / 3600);
-  const m = Math.ceil((seconds % 3600) / 60);
-  return m > 0 && m < 60 ? `${h} h ${m} min` : `${h} h`;
 }
 
 function getCachedTts(key: string) {
@@ -100,8 +84,14 @@ function getCachedTts(key: string) {
     if (fs.existsSync(diskPath)) {
       const buf = fs.readFileSync(diskPath);
       if (buf.length > 44) {
-        const loaded = { audioBase64: buf.toString('base64'), mimeType: 'audio/wav' };
-        ttsCache.set(key, loaded);
+        const now = new Date();
+        try {
+          fs.utimesSync(diskPath, now, now);
+        } catch {
+          // Ignore touch failure
+        }
+        const loaded = { wavBuffer: buf, mimeType: 'audio/wav' };
+        setMemoryCachedTts(key, loaded);
         return loaded;
       }
     }
@@ -111,30 +101,75 @@ function getCachedTts(key: string) {
   return undefined;
 }
 
-function setCachedTts(key: string, value: { audioBase64: string; mimeType: string }) {
-  if (ttsCache.size >= TTS_CACHE_MAX) {
-    const oldest = ttsCache.keys().next().value;
-    if (oldest) ttsCache.delete(oldest);
+function setMemoryCachedTts(key: string, value: { wavBuffer: Buffer; mimeType: string }) {
+  const existing = ttsCache.get(key);
+  if (existing) {
+    ttsCacheBytes -= existing.wavBuffer.length;
+    ttsCache.delete(key);
+  }
+  while (
+    (ttsCache.size >= TTS_CACHE_MAX_FILES ||
+      ttsCacheBytes + value.wavBuffer.length > TTS_CACHE_MAX_BYTES) &&
+    ttsCache.size > 0
+  ) {
+    const oldestKey = ttsCache.keys().next().value;
+    if (!oldestKey) break;
+    const oldest = ttsCache.get(oldestKey);
+    if (oldest) ttsCacheBytes -= oldest.wavBuffer.length;
+    ttsCache.delete(oldestKey);
   }
   ttsCache.set(key, value);
+  ttsCacheBytes += value.wavBuffer.length;
+}
+
+function setCachedTts(key: string, value: { wavBuffer: Buffer; mimeType: string }) {
+  setMemoryCachedTts(key, value);
   try {
     if (value.mimeType.includes('wav')) {
-      fs.writeFileSync(path.join(TTS_DISK_DIR, `${key}.wav`), Buffer.from(value.audioBase64, 'base64'));
+      fs.writeFileSync(path.join(TTS_DISK_DIR, `${key}.wav`), value.wavBuffer);
+      pruneDiskCache(TTS_DISK_DIR, TTS_DISK_MAX_BYTES, TTS_DISK_MAX_FILES);
     }
   } catch {
     // Ignore disk write failure
   }
 }
 
-// Strict upload configuration: memory storage, 25 MB limit, allowlisted formats
-const ALLOWED_EXTENSIONS = new Set(['.pdf', '.epub', '.txt', '.md']);
+function sendTtsPayload(
+  req: express.Request,
+  res: express.Response,
+  payload: { wavBuffer: Buffer; mimeType: string },
+  cached: boolean
+) {
+  const accept = String(req.headers.accept || '').toLowerCase();
+  const wantsBinary =
+    req.body?.format === 'binary' ||
+    (accept.includes('audio/') && !accept.includes('application/json;only'));
+  res.setHeader('X-Folio-Engine', 'local');
+  res.setHeader('X-Folio-Cache', cached ? 'hit' : 'miss');
+  if (wantsBinary) {
+    res.setHeader('Content-Type', payload.mimeType || 'audio/wav');
+    res.setHeader('Content-Length', String(payload.wavBuffer.length));
+    res.setHeader('Cache-Control', 'private, max-age=86400');
+    res.status(200).send(payload.wavBuffer);
+    return;
+  }
+  res.json({
+    audioBase64: payload.wavBuffer.toString('base64'),
+    mimeType: payload.mimeType,
+    engine: 'local',
+    cached,
+  });
+}
+
+// Strict upload configuration: memory storage, 40 MB limit (matches client), allowlisted formats
+const ALLOWED_EXTENSIONS = new Set(['.pdf', '.epub', '.doc', '.docx', '.txt', '.md']);
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 25 * 1024 * 1024, files: 1 },
+  limits: { fileSize: 40 * 1024 * 1024, files: 1 },
   fileFilter: (_req, file, cb) => {
     const ext = path.extname(file.originalname).toLowerCase();
     if (!ALLOWED_EXTENSIONS.has(ext)) {
-      cb(new Error('Formato no soportado. Sube un archivo PDF, EPUB, TXT o MD.'));
+      cb(new Error('Formato no soportado. Sube un archivo PDF, EPUB, Word (.doc/.docx), TXT o MD.'));
       return;
     }
     cb(null, true);
@@ -146,89 +181,6 @@ interface ParsedChapter {
   title: string;
   paragraphs: string[];
   pageNumber?: number;
-}
-
-function decodeHtmlEntities(input: string): string {
-  return input
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&ldquo;|&rdquo;/gi, '"')
-    .replace(/&lsquo;|&rsquo;/gi, "'")
-    .replace(/&mdash;/gi, '—')
-    .replace(/&ndash;/gi, '–')
-    .replace(/&hellip;/gi, '…')
-    .replace(/&#(\d+);/g, (_m, code) => String.fromCharCode(Number(code)))
-    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => String.fromCharCode(parseInt(hex, 16)));
-}
-
-function stripHtmlToParagraphs(html: string): { title?: string; paragraphs: string[] } {
-  const titleMatch = html.match(/<h[1-3][^>]*>([\s\S]*?)<\/h[1-3]>/i);
-  const rawTitle = titleMatch
-    ? decodeHtmlEntities(titleMatch[1].replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim()
-    : undefined;
-
-  const cleaned = html
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<head[\s\S]*?<\/head>/gi, ' ')
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/(p|div|li|h[1-6]|blockquote)>/gi, '\n\n')
-    .replace(/<[^>]+>/g, '');
-
-  const decoded = decodeHtmlEntities(cleaned);
-  const paragraphs = decoded
-    .split(/\n{2,}/)
-    .map((p) => p.replace(/\s+/g, ' ').trim())
-    .filter((p) => p.length >= 2);
-
-  const title = rawTitle && rawTitle.length <= 120 ? rawTitle : undefined;
-  if (title && paragraphs.length > 1 && paragraphs[0].toLowerCase() === title.toLowerCase()) {
-    paragraphs.shift();
-  }
-
-  return {
-    title,
-    paragraphs,
-  };
-}
-
-function splitLongText(text: string, maxLength = 520): string[] {
-  const cleaned = text.replace(/\s+/g, ' ').trim();
-  if (!cleaned) return [];
-  if (cleaned.length <= maxLength) return [cleaned];
-
-  const sentences = cleaned.match(/[^.!?…]+[.!?…]+["»”)]*|[^.!?…]+$/g) ?? [cleaned];
-  const chunks: string[] = [];
-  let current = '';
-
-  for (const raw of sentences) {
-    const sentence = raw.trim();
-    if (!sentence) continue;
-    if (!current) {
-      current = sentence;
-    } else if ((current + ' ' + sentence).length <= maxLength) {
-      current += ' ' + sentence;
-    } else {
-      chunks.push(current);
-      current = sentence;
-    }
-  }
-  if (current) chunks.push(current);
-  return chunks;
-}
-
-function normalizeParagraphsForNarration(rawParagraphs: string[]): string[] {
-  const out: string[] = [];
-  for (const p of rawParagraphs) {
-    const trimmed = p.replace(/\s+/g, ' ').trim();
-    if (trimmed.length < 2) continue;
-    out.push(...splitLongText(trimmed, 520));
-  }
-  return out;
 }
 
 async function parsePdfBuffer(buffer: Buffer, baseTitle: string) {
@@ -277,167 +229,11 @@ async function parsePdfBuffer(buffer: Buffer, baseTitle: string) {
     );
   }
 
-  // Group very large PDFs softly? Keep up to 120 pages readable cleanly.
   return {
     title: metaTitle,
     author: metaAuthor,
     pageCount: extracted.totalPages || pages.length,
-    chapters: chapters.slice(0, 120),
-  };
-}
-
-function resolveZipPath(baseDir: string, relativeHref: string): string {
-  const cleanHref = relativeHref.split('#')[0];
-  const combined = baseDir ? `${baseDir}/${cleanHref}` : cleanHref;
-  const parts = combined.split('/');
-  const resolved: string[] = [];
-  for (const part of parts) {
-    if (!part || part === '.') continue;
-    if (part === '..') {
-      resolved.pop();
-    } else {
-      resolved.push(part);
-    }
-  }
-  return resolved.join('/');
-}
-
-async function parseEpubBuffer(buffer: Buffer, baseTitle: string) {
-  const zip = await JSZip.loadAsync(buffer);
-  const containerFile = zip.file('META-INF/container.xml');
-  if (!containerFile) {
-    throw new Error('Archivo EPUB inválido: falta META-INF/container.xml.');
-  }
-  const containerXml = await containerFile.async('text');
-  const rootfileMatch = containerXml.match(/full-path="([^"]+)"/i);
-  if (!rootfileMatch) {
-    throw new Error('Archivo EPUB inválido: no se encontró el manifiesto OPF.');
-  }
-
-  const opfPath = rootfileMatch[1];
-  const opfFile = zip.file(opfPath);
-  if (!opfFile) {
-    throw new Error('Archivo EPUB inválido: no se pudo leer el archivo OPF.');
-  }
-  const opfXml = await opfFile.async('text');
-  const opfDir = path.posix.dirname(opfPath) === '.' ? '' : path.posix.dirname(opfPath);
-
-  const titleMatch = opfXml.match(/<dc:title[^>]*>([\s\S]*?)<\/dc:title>/i);
-  const creatorMatch = opfXml.match(/<dc:creator[^>]*>([\s\S]*?)<\/dc:creator>/i);
-  const metaTitle = titleMatch
-    ? decodeHtmlEntities(titleMatch[1].replace(/<[^>]+>/g, '')).trim().slice(0, 140)
-    : baseTitle;
-  const metaAuthor = creatorMatch
-    ? decodeHtmlEntities(creatorMatch[1].replace(/<[^>]+>/g, '')).trim().slice(0, 100)
-    : 'Autor desconocido';
-
-  const manifest = new Map<string, { href: string; mediaType: string }>();
-  const itemRegex = /<item\b[^>]*>/gi;
-  let itemMatch: RegExpExecArray | null;
-  while ((itemMatch = itemRegex.exec(opfXml)) !== null) {
-    const tag = itemMatch[0];
-    const idM = tag.match(/\bid="([^"]+)"/i);
-    const hrefM = tag.match(/\bhref="([^"]+)"/i);
-    const typeM = tag.match(/\bmedia-type="([^"]+)"/i);
-    if (idM && hrefM) {
-      manifest.set(idM[1], {
-        href: decodeHtmlEntities(hrefM[1]),
-        mediaType: typeM ? typeM[1] : '',
-      });
-    }
-  }
-
-  const spineIds: string[] = [];
-  const itemrefRegex = /<itemref\b[^>]*idref="([^"]+)"[^>]*>/gi;
-  let refMatch: RegExpExecArray | null;
-  while ((refMatch = itemrefRegex.exec(opfXml)) !== null) {
-    spineIds.push(refMatch[1]);
-  }
-
-  const chapters: ParsedChapter[] = [];
-  let chapterNum = 1;
-  for (const id of spineIds) {
-    const entry = manifest.get(id);
-    if (!entry) continue;
-    const isHtml =
-      entry.mediaType.includes('html') || /\.(xhtml|html|htm)$/i.test(entry.href);
-    if (!isHtml) continue;
-    const filePath = resolveZipPath(opfDir, entry.href);
-    const contentFile = zip.file(filePath) ?? zip.file(decodeURIComponent(filePath));
-    if (!contentFile) continue;
-
-    const html = await contentFile.async('text');
-    const parsed = stripHtmlToParagraphs(html);
-    const normalized = normalizeParagraphsForNarration(parsed.paragraphs);
-    if (normalized.length === 0) continue;
-
-    chapters.push({
-      id: `ch-${chapterNum}`,
-      title: parsed.title || `Capítulo ${chapterNum}`,
-      paragraphs: normalized,
-    });
-    chapterNum++;
-    if (chapters.length >= 120) break;
-  }
-
-  if (chapters.length === 0) {
-    throw new Error('No se encontraron capítulos de texto legibles en este EPUB.');
-  }
-
-  return {
-    title: metaTitle || baseTitle,
-    author: metaAuthor || 'Autor desconocido',
-    pageCount: undefined,
-    chapters,
-  };
-}
-
-function parsePlainTextBuffer(buffer: Buffer, baseTitle: string) {
-  const text = buffer.toString('utf8').replace(/\r\n/g, '\n').trim();
-  if (!text) {
-    throw new Error('El archivo de texto está vacío.');
-  }
-
-  const sections = text.split(/(?=^#{1,2}\s+.+$|^Cap[íi]tulo\s+\w+.*$)/im);
-  const chapters: ParsedChapter[] = [];
-  let idx = 1;
-
-  for (const rawSection of sections) {
-    const trimmed = rawSection.trim();
-    if (!trimmed) continue;
-    const lines = trimmed.split('\n');
-    const firstLine = lines[0].trim();
-    const looksLikeHeading =
-      /^#{1,2}\s+/.test(firstLine) || /^Cap[íi]tulo\s+/i.test(firstLine);
-
-    const title = looksLikeHeading
-      ? firstLine.replace(/^#{1,2}\s+/, '').slice(0, 120)
-      : sections.length === 1
-        ? baseTitle
-        : `Sección ${idx}`;
-
-    const bodyText = looksLikeHeading ? lines.slice(1).join('\n') : trimmed;
-    const rawParas = bodyText
-      .split(/\n{2,}/)
-      .map((p) => p.replace(/\s+/g, ' ').trim())
-      .filter((p) => p.length >= 2);
-
-    const paragraphs = normalizeParagraphsForNarration(rawParas);
-    if (paragraphs.length === 0) continue;
-
-    chapters.push({
-      id: `sec-${idx}`,
-      title,
-      paragraphs,
-    });
-    idx++;
-  }
-
-  return {
-    title: baseTitle,
-    author: 'Biblioteca personal',
-    pageCount: undefined,
-    chapters: chapters.length > 0 ? chapters : [{ id: 'sec-1', title: baseTitle, paragraphs: normalizeParagraphsForNarration([text]) }],
+    chapters: chapters.slice(0, 160),
   };
 }
 
@@ -452,7 +248,7 @@ app.get('/api/voices', (_req, res) => {
 app.post('/api/parse-document', upload.single('file'), async (req, res) => {
   try {
     if (!req.file) {
-      res.status(400).json({ error: 'Debes seleccionar un archivo PDF, EPUB, TXT o MD.' });
+      res.status(400).json({ error: 'Debes seleccionar un archivo PDF, EPUB, Word (.doc/.docx), TXT o MD.' });
       return;
     }
 
@@ -468,9 +264,56 @@ app.post('/api/parse-document', upload.single('file'), async (req, res) => {
     if (ext === '.pdf') {
       result = await parsePdfBuffer(req.file.buffer, baseTitle);
     } else if (ext === '.epub') {
-      result = await parseEpubBuffer(req.file.buffer, baseTitle);
+      result = await parseEpubBytes(req.file.buffer, originalName);
+    } else if (ext === '.docx') {
+      result = await parseDocxBytes(req.file.buffer, originalName);
+    } else if (ext === '.doc') {
+      const buf = req.file.buffer;
+      const head = buf.subarray(0, 64).toString('utf8').trimStart().toLowerCase();
+      if (buf.length >= 2 && buf[0] === 0x50 && buf[1] === 0x4b) {
+        result = await parseDocxBytes(buf, originalName);
+      } else if (head.startsWith('{\\rtf')) {
+        let rawRtf: string;
+        try {
+          rawRtf = new TextDecoder('utf-8', { fatal: true }).decode(buf);
+        } catch {
+          rawRtf = buf.toString('latin1');
+        }
+        const text = stripRtfToText(rawRtf);
+        result = parsePlainTextContent(text, originalName);
+        result.author = 'Documento Word';
+      } else if (head.startsWith('<!doctype') || head.startsWith('<html') || head.startsWith('<meta')) {
+        const htmlParsed = stripHtmlToParagraphs(buf.toString('utf8'));
+        const paragraphs = normalizeParagraphsForNarration(htmlParsed.paragraphs);
+        if (paragraphs.length === 0) {
+          throw new Error('No se encontró texto legible en este archivo Word (.doc).');
+        }
+        result = {
+          title: htmlParsed.title || baseTitle,
+          author: 'Documento Word',
+          chapters: [
+            {
+              id: 'doc-1',
+              title: htmlParsed.title || baseTitle,
+              paragraphs,
+            },
+          ],
+          pageCount: undefined,
+        };
+      } else {
+        const extractor = new WordExtractor();
+        const extracted = await extractor.extract(buf);
+        const body = extracted.getBody().trim();
+        if (!body) {
+          throw new Error(
+            'No se pudo extraer texto legible de este archivo Word (.doc). Prueba guardarlo como .docx o PDF.'
+          );
+        }
+        result = parsePlainTextContent(body, originalName);
+        result.author = 'Documento Word';
+      }
     } else {
-      result = parsePlainTextBuffer(req.file.buffer, baseTitle);
+      result = parsePlainTextContent(req.file.buffer.toString('utf8'), originalName);
     }
 
     const totalWords = result.chapters.reduce(
@@ -483,7 +326,14 @@ app.post('/api/parse-document', upload.single('file'), async (req, res) => {
       0
     );
 
-    const format = ext === '.pdf' ? 'pdf' : ext === '.epub' ? 'epub' : 'txt';
+    const format =
+      ext === '.pdf'
+        ? 'pdf'
+        : ext === '.epub'
+          ? 'epub'
+          : ext === '.doc' || ext === '.docx'
+            ? 'doc'
+            : 'txt';
 
     res.json({
       title: result.title,
@@ -519,8 +369,26 @@ app.use(
 );
 
 app.post('/api/tts', async (req, res) => {
+  let activeJob: InFlightTtsJob | undefined;
+  let releasedWaiter = false;
+
   try {
-    const requestedEngine = req.body?.engine === 'gemini' ? 'gemini' : 'local';
+    const clientIp = String(
+      req.headers['x-forwarded-for']?.toString().split(',')[0]?.trim() ||
+        req.ip ||
+        req.socket.remoteAddress ||
+        'unknown'
+    );
+    const rate = ttsRateLimiter.check(clientIp);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+      res.status(429).json({
+        code: 'RATE_LIMIT',
+        error: `Demasiadas solicitudes de voz seguidas. Intenta de nuevo en ${rate.retryAfterSeconds} s.`,
+      });
+      return;
+    }
+
     const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
     const requestedVoice = typeof req.body?.voice === 'string' ? req.body.voice : 'Kore';
     const voice = ALLOWED_VOICES.has(requestedVoice) ? requestedVoice : 'Kore';
@@ -545,154 +413,74 @@ app.post('/api/tts', async (req, res) => {
 
     const cacheKey = crypto
       .createHash('sha256')
-      .update(`${requestedEngine}|${voice}|${styleKey}|${language}|${text}`)
+      .update(`local|${voice}|${styleKey}|${language}|${text}`)
       .digest('hex');
 
     const cached = getCachedTts(cacheKey);
     if (cached) {
-      res.json({ ...cached, engine: requestedEngine, cached: true });
+      sendTtsPayload(req, res, cached, true);
       return;
     }
 
-    // Default unlimited local neural voices (Piper ONNX: 2 female high-quality + 3 male)
-    if (requestedEngine === 'local') {
-      let pendingLocal = ttsInFlight.get(cacheKey);
-      if (!pendingLocal) {
-        pendingLocal = (async () => {
-          const synth = await synthesizeWithPiper(text, voice, styleKey);
-          const payload = {
-            audioBase64: synth.audioBase64,
-            mimeType: synth.mimeType,
-          };
-          setCachedTts(cacheKey, payload);
-          return payload;
-        })().finally(() => {
-          ttsInFlight.delete(cacheKey);
-        });
-        ttsInFlight.set(cacheKey, pendingLocal);
-      }
-      const payload = await pendingLocal;
-      res.json({ ...payload, engine: 'local', cached: false });
-      return;
-    }
-
-    if (!process.env.GEMINI_API_KEY) {
-      res.status(503).json({
-        code: 'MISSING_KEY',
-        error:
-          'Falta configurar GEMINI_API_KEY en Settings > Secrets para la narración IA en la nube.',
-      });
-      return;
-    }
-
-    // Fast circuit-breaker while upstream rate limit is active (re-checks after at most 45s)
-    if (ttsQuotaCooldown && Date.now() < ttsQuotaCooldown.until) {
-      const remaining = Math.max(1, Math.ceil((ttsQuotaCooldown.until - Date.now()) / 1000));
-      res.status(429).json({
-        code: 'QUOTA_EXCEEDED',
-        isDailyLimit: ttsQuotaCooldown.isDailyLimit,
-        retryAfterSeconds: remaining,
-        retryLabel: ttsQuotaCooldown.retryLabel,
-        error: ttsQuotaCooldown.errorMessage,
-      });
-      return;
-    }
-
-    let pending = ttsInFlight.get(cacheKey);
-    if (!pending) {
-      pending = (async () => {
-        const interaction = await audioAi.interactions.create(
-          {
-            model: 'gemini-3.8-flash-lite-tts',
-            input: [
-              {
-                type: 'text',
-                text,
-                annotations: [
-                  {
-                    type: 'speech_metadata',
-                    style: ALLOWED_STYLES[styleKey],
-                  },
-                ],
-              },
-            ],
-            response_format: { type: 'audio' },
-            generation_config: {
-              speech_config: [
-                {
-                  language,
-                  voice: resolveGeminiVoice(voice),
-                },
-              ],
-            },
-            store: false,
-          },
-          { maxRetries: 0, timeout: 12000 }
-        );
-
-        const audio = interaction.output_audio;
-        if (!audio?.data) {
-          throw new Error('El servicio de voz no devolvió audio.');
-        }
-
+    let job = ttsInFlight.get(cacheKey);
+    if (!job) {
+      const controller = new AbortController();
+      const promise = (async () => {
+        const synth = await synthesizeWithPiperBuffer(text, voice, styleKey, controller.signal);
         const payload = {
-          audioBase64: audio.data,
-          mimeType: audio.mime_type || 'audio/wav',
+          wavBuffer: synth.wavBuffer,
+          mimeType: synth.mimeType,
         };
-        ttsQuotaCooldown = null;
         setCachedTts(cacheKey, payload);
         return payload;
       })().finally(() => {
         ttsInFlight.delete(cacheKey);
       });
-      ttsInFlight.set(cacheKey, pending);
+      job = { promise, controller, waiters: 0 };
+      ttsInFlight.set(cacheKey, job);
     }
 
-    const payload = await pending;
-    res.json({ ...payload, cached: false });
+    job.waiters += 1;
+    activeJob = job;
+
+    const releaseWaiter = (abortIfOrphan: boolean) => {
+      if (releasedWaiter || !activeJob) return;
+      releasedWaiter = true;
+      activeJob.waiters = Math.max(0, activeJob.waiters - 1);
+      if (abortIfOrphan && activeJob.waiters === 0) {
+        activeJob.controller.abort();
+      }
+    };
+
+    const onClose = () => {
+      if (!res.writableEnded) {
+        releaseWaiter(true);
+      }
+    };
+    res.once('close', onClose);
+
+    try {
+      const payload = await job.promise;
+      res.off('close', onClose);
+      releaseWaiter(false);
+      if (res.writableEnded || res.destroyed) return;
+      sendTtsPayload(req, res, payload, false);
+    } catch (err) {
+      res.off('close', onClose);
+      releaseWaiter(false);
+      throw err;
+    }
   } catch (err: unknown) {
+    if (res.writableEnded || res.destroyed) return;
+    if (err instanceof Error && err.name === 'AbortError') {
+      res.status(499).json({ code: 'CANCELLED', error: 'Síntesis cancelada.' });
+      return;
+    }
     const rawMsg = err instanceof Error ? err.message : 'Error generando la narración de voz.';
-    const statusMatch =
-      typeof err === 'object' && err !== null && 'status' in err
-        ? Number((err as { status?: unknown }).status)
-        : 0;
-
-    if (statusMatch === 403 || rawMsg.includes('PERMISSION_DENIED') || rawMsg.includes('API_KEY_INVALID')) {
-      res.status(403).json({
-        code: 'AUTH_ERROR',
-        error:
-          'Revisa la clave de API en Settings > Secrets para habilitar la narración realista.',
-      });
-      return;
-    }
-    if (statusMatch === 429 || rawMsg.includes('RESOURCE_EXHAUSTED') || rawMsg.includes('Rate limit')) {
-      const isDailyLimit = /per day|free tier/i.test(rawMsg);
-      const parsedSeconds = parseRetrySeconds(rawMsg);
-      const retryLabel = formatWaitLabel(parsedSeconds);
-      const friendlyMessage = isDailyLimit
-        ? `Se alcanzó el límite diario de voz IA en la nube (10 solicitudes/día en el plan gratuito; se renueva en aprox. ${retryLabel}). Puedes seguir escuchando al instante con las 14 voces neuronales integradas.`
-        : `Límite temporal de voz IA en la nube alcanzado (reintento en aprox. ${retryLabel}). Cambiamos a las voces neuronales integradas.`;
-
-      // Remember cooldown up to 45s so repeated clicks respond in <5ms, while still recovering promptly if key changes
-      ttsQuotaCooldown = {
-        until: Date.now() + Math.min(45, parsedSeconds) * 1000,
-        isDailyLimit,
-        retryLabel,
-        errorMessage: friendlyMessage,
-      };
-      res.status(429).json({
-        code: 'QUOTA_EXCEEDED',
-        isDailyLimit,
-        retryAfterSeconds: Math.min(45, parsedSeconds),
-        retryLabel,
-        error: friendlyMessage,
-      });
-      return;
-    }
     if (/timeout|aborted|ETIMEDOUT/i.test(rawMsg)) {
       res.status(504).json({
         code: 'TIMEOUT',
-        error: 'La síntesis de voz IA tardó demasiado. Puedes continuar al instante con las voces neuronales integradas.',
+        error: 'La síntesis de voz neuronal tardó demasiado. Inténtalo de nuevo.',
       });
       return;
     }

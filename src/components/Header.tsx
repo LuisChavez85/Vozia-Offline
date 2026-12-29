@@ -33,7 +33,7 @@ export function Header({ activeView, onNavigate, onOpenUpload }: HeaderProps) {
           onClick={() => handleNav('home')}
           className="font-display text-[28px] font-semibold tracking-tight leading-none text-[#1C1917] dark:text-[#F1EDE5] whitespace-nowrap shrink-0 focus-visible:outline-offset-4"
         >
-          Folio
+          Vozia Offline
         </button>
 
         {/* Zone 2: 5 clean single-line text nav links */}

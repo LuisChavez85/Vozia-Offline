@@ -3,11 +3,13 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   VOICE_OPTIONS,
   type NarrationStyle,
-  type VoiceEngine,
   type VoiceId,
   type VoiceOption,
 } from '../types';
-import { readJsonResponse } from '../utils/http';
+import {
+  fetchTtsAudioBlobUrl,
+  SILENT_WAV_DATA_URI,
+} from '../utils/audioClient';
 
 const VOICE_SAMPLES: Record<VoiceId, string> = {
   Kore: '¡Qué alegría leer contigo! Soy Clara, de México, con una voz cálida y expresiva.',
@@ -17,6 +19,9 @@ const VOICE_SAMPLES: Record<VoiceId, string> = {
   Valentina: 'Hola, soy Valentina, de Argentina. Mi tono es grave y cálido, ideal para literatura.',
   Camila: 'Hola, soy Camila, de Colombia. Te leo con una cadencia suave, natural y amable.',
   Mariana: 'Hola, soy Mariana, de México. Leo tus libros y documentos con un ritmo ágil y claro.',
+  Alba: 'Hola, soy Alba, de España. Narro tus audiolibros con una voz rica, cercana y muy expresiva.',
+  Esther: '¡Hola! Soy Esther, de España. Me encanta leer cada historia con dicción clara y natural.',
+  Angelina: 'Hola, soy Angelina, de España. Te acompaño con una voz luminosa, ágil y entonada.',
   Puck: 'Hola, soy Diego, de España. Te acompaño con una entonación equilibrada y ágil.',
   Fenrir: 'Hola, soy Tomás, de España. Una voz serena y firme para historia y clásicos.',
   Victor: 'Hola, soy Víctor, de España. Mi registro grave y cálido es ideal para novelas y cartas.',
@@ -24,6 +29,9 @@ const VOICE_SAMPLES: Record<VoiceId, string> = {
   Nicolas: 'Hola, soy Nicolás, de Colombia. Te leo con una voz profunda, sobria y reposada.',
   Emilio: 'Hola, soy Emilio, de México. Una narración natural y pausada para disfrutar sin prisa.',
   Gabriel: 'Hola, soy Gabriel, de España. Registro profundo y firme para crónicas y misterio.',
+  Bruno: 'Hola, soy Bruno, de España. Te leo con una voz cálida, firme y de ritmo cinematográfico.',
+  Rodrigo: 'Hola, soy Rodrigo, de España. Mi tono sereno y expresivo es ideal para ficción y ensayo.',
+  Martin: 'Hola, soy Martín, de España. Una voz grave y reposada para disfrutar cada capítulo con calma.',
 };
 
 const ACCENT_FILTERS = ['Todas', 'México', 'Colombia', 'Argentina', 'España'] as const;
@@ -33,50 +41,29 @@ type AccentFilter = (typeof ACCENT_FILTERS)[number];
 const previewUrlCache = new Map<string, string>();
 const previewInFlight = new Map<string, Promise<string>>();
 
-const SILENT_WAV_DATA_URI =
-  'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
-
-function base64ToBlobUrl(base64: string, mimeType: string): string {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return URL.createObjectURL(new Blob([bytes], { type: mimeType || 'audio/wav' }));
-}
-
 interface VoicePickerProps {
   selectedVoice: VoiceId;
-  voiceEngine?: VoiceEngine;
   narrationStyle?: NarrationStyle;
   compact?: boolean;
   onSelect: (voiceId: VoiceId) => void;
   onBeforePreview?: () => void;
-  onChangeEngine?: (engine: VoiceEngine) => void;
 }
 
 export function VoicePicker({
   selectedVoice,
-  voiceEngine = 'local',
   narrationStyle = 'literaria',
   compact = false,
   onSelect,
   onBeforePreview,
-  onChangeEngine,
 }: VoicePickerProps) {
   const [previewingId, setPreviewingId] = useState<VoiceId | null>(null);
   const [loadingId, setLoadingId] = useState<VoiceId | null>(null);
   const [error, setError] = useState('');
-  const [activeEngine, setActiveEngine] = useState<VoiceEngine>(voiceEngine);
   const [accentFilter, setAccentFilter] = useState<AccentFilter>('Todas');
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUnlockedRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
-
-  useEffect(() => {
-    setActiveEngine(voiceEngine);
-  }, [voiceEngine]);
 
   const stopPreview = () => {
     abortRef.current?.abort();
@@ -117,13 +104,6 @@ export function VoicePicker({
       });
   };
 
-  const handleEngineSwitch = (nextEngine: VoiceEngine) => {
-    stopPreview();
-    setError('');
-    setActiveEngine(nextEngine);
-    onChangeEngine?.(nextEngine);
-  };
-
   const handlePreview = async (voice: VoiceOption) => {
     setError('');
     if (previewingId === voice.id || loadingId === voice.id) {
@@ -137,7 +117,7 @@ export function VoicePicker({
     const sampleText = VOICE_SAMPLES[voice.id];
     unlockAudio();
 
-    const cacheKey = `${activeEngine}|${voice.id}|${narrationStyle}`;
+    const cacheKey = `local|${voice.id}|${narrationStyle}`;
     const cachedUrl = previewUrlCache.get(cacheKey);
     if (cachedUrl) {
       if (!audioRef.current) audioRef.current = new Audio();
@@ -159,41 +139,19 @@ export function VoicePicker({
     setLoadingId(voice.id);
     const controller = new AbortController();
     abortRef.current = controller;
-    const timeoutId = window.setTimeout(
-      () => controller.abort(),
-      activeEngine === 'local' ? 22000 : 12000
-    );
+    const timeoutId = window.setTimeout(() => controller.abort(), 45000);
 
     try {
       let pending = previewInFlight.get(cacheKey);
       if (!pending) {
         pending = (async () => {
-          const res = await fetch('/api/tts', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              text: sampleText,
-              voice: voice.id,
-              style: narrationStyle,
-              language: 'es-ES',
-              engine: activeEngine,
-            }),
+          const url = await fetchTtsAudioBlobUrl({
+            text: sampleText,
+            voice: voice.id,
+            style: narrationStyle,
+            language: 'es-ES',
             signal: controller.signal,
           });
-          const data = await readJsonResponse<{
-            audioBase64?: string;
-            mimeType?: string;
-            error?: string;
-            code?: string;
-          }>(res, 'No se pudo cargar la muestra de voz.');
-          if (!res.ok || !data.audioBase64) {
-            const err = new Error(data.error || 'No se pudo generar la muestra de voz.') as Error & {
-              code?: string;
-            };
-            err.code = data.code;
-            throw err;
-          }
-          const url = base64ToBlobUrl(data.audioBase64, data.mimeType || 'audio/wav');
           previewUrlCache.set(cacheKey, url);
           return url;
         })().finally(() => {
@@ -333,86 +291,45 @@ export function VoicePicker({
 
   return (
     <div className="space-y-4">
+      <p className="text-[11px] leading-snug text-[#665F57] dark:text-[#9E978C]">
+        20 voces neuronales en español (10 mujeres y 10 hombres) de México, Colombia, Argentina y España. Sin límite diario de uso.
+      </p>
+
       <div
         role="group"
-        aria-label="Motor de narración"
-        className="grid grid-cols-2 gap-1 p-1 bg-[#EAE5DC] dark:bg-[#141311] border border-[#E4DDD2] dark:border-[#2F2B26]"
+        aria-label="Filtrar por país"
+        className="flex items-center gap-4 overflow-x-auto border-b border-[#E4DDD2] dark:border-[#2F2B26]"
       >
-        {[
-          { id: 'local' as VoiceEngine, label: 'Neurales (14)' },
-          { id: 'gemini' as VoiceEngine, label: 'IA nube' },
-        ].map((opt) => (
-          <button
-            key={opt.id}
-            type="button"
-            onClick={() => handleEngineSwitch(opt.id)}
-            className={`py-1.5 px-2 text-xs font-medium transition-colors whitespace-nowrap ${
-              activeEngine === opt.id
-                ? 'bg-[#FAF8F4] dark:bg-[#25221E] text-[#1C1917] dark:text-[#F1EDE5]'
-                : 'text-[#665F57] dark:text-[#9E978C]'
-            }`}
-          >
-            {opt.label}
-          </button>
-        ))}
+        {ACCENT_FILTERS.map((accent) => {
+          const active = accentFilter === accent;
+          return (
+            <button
+              key={accent}
+              type="button"
+              onClick={() => setAccentFilter(accent)}
+              className={`relative pb-2 text-xs whitespace-nowrap shrink-0 transition-colors ${
+                active
+                  ? 'font-medium text-[#1B4332] dark:text-[#C8A878]'
+                  : 'text-[#665F57] dark:text-[#9E978C] hover:text-[#1C1917] dark:hover:text-[#F1EDE5]'
+              }`}
+            >
+              {accent}
+              {active && (
+                <span className="absolute inset-x-0 bottom-0 h-[1.5px] bg-[#1B4332] dark:bg-[#C8A878]" />
+              )}
+            </button>
+          );
+        })}
       </div>
-
-      {activeEngine === 'local' ? (
-        <p className="text-[11px] leading-snug text-[#665F57] dark:text-[#9E978C]">
-          14 voces neuronales en español (7 mujeres y 7 hombres) de México, Colombia, Argentina y España. Sin límite diario de uso.
-        </p>
-      ) : (
-        <p className="text-[11px] leading-snug text-[#665F57] dark:text-[#9E978C]">
-          Motor opcional en la nube (plan gratuito sujeto a 10 solicitudes/día; si se agota cambia a las voces neuronales integradas).
-        </p>
-      )}
-
-      {!compact && (
-        <div
-          role="group"
-          aria-label="Filtrar por país"
-          className="flex items-center gap-4 overflow-x-auto border-b border-[#E4DDD2] dark:border-[#2F2B26]"
-        >
-          {ACCENT_FILTERS.map((accent) => {
-            const active = accentFilter === accent;
-            return (
-              <button
-                key={accent}
-                type="button"
-                onClick={() => setAccentFilter(accent)}
-                className={`relative pb-2 text-xs whitespace-nowrap shrink-0 transition-colors ${
-                  active
-                    ? 'font-medium text-[#1B4332] dark:text-[#C8A878]'
-                    : 'text-[#665F57] dark:text-[#9E978C] hover:text-[#1C1917] dark:hover:text-[#F1EDE5]'
-                }`}
-              >
-                {accent}
-                {active && (
-                  <span className="absolute inset-x-0 bottom-0 h-[1.5px] bg-[#1B4332] dark:bg-[#C8A878]" />
-                )}
-              </button>
-            );
-          })}
-        </div>
-      )}
 
       {renderGroup('Voces femeninas', femaleVoices)}
       {renderGroup('Voces masculinas', maleVoices)}
       {error && (
         <div
-          className="text-xs leading-relaxed p-2.5 bg-amber-50 dark:bg-amber-950/35 border border-amber-300/60 dark:border-amber-700/60 text-amber-950 dark:text-amber-100 flex flex-wrap items-center justify-between gap-2"
+          className="text-xs leading-relaxed p-2.5 bg-amber-50 dark:bg-amber-950/35 border border-amber-300/60 dark:border-amber-700/60 text-amber-950 dark:text-amber-100"
           role="alert"
         >
           <span>{error}</span>
-          {activeEngine !== 'local' && (
-            <button
-              type="button"
-              onClick={() => handleEngineSwitch('local')}
-              className="font-medium underline whitespace-nowrap shrink-0"
-            >
-              Usar voces neurales gratis
-            </button>
-          )}
         </div>
       )}
     </div>

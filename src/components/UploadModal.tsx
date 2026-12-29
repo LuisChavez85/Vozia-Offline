@@ -13,6 +13,7 @@ import {
 } from '../utils/documentParser';
 import { readJsonResponse } from '../utils/http';
 import { formatDuration, getFormatLabel } from '../utils/library';
+import { useModalA11y } from '../utils/useModalA11y';
 import { VoicePicker } from './VoicePicker';
 
 interface UploadModalProps {
@@ -25,6 +26,7 @@ const COVER_SWATCHES = ['#1B4332', '#2C3E50', '#4A3728', '#3F2E3E', '#2F3E46'];
 
 export function UploadModal({ open, onClose, onSaveBook }: UploadModalProps) {
   const inputRef = useRef<HTMLInputElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
   const [dragging, setDragging] = useState(false);
   const [parsing, setParsing] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -40,8 +42,6 @@ export function UploadModal({ open, onClose, onSaveBook }: UploadModalProps) {
   const [audience, setAudience] = useState<AudienceRating>('adult');
   const [voiceId, setVoiceId] = useState<VoiceId>('Kore');
   const [accent, setAccent] = useState(COVER_SWATCHES[0]);
-
-  if (!open) return null;
 
   const resetAll = () => {
     setSelectedFile(null);
@@ -62,11 +62,15 @@ export function UploadModal({ open, onClose, onSaveBook }: UploadModalProps) {
     onClose();
   };
 
+  useModalA11y(open, dialogRef, handleClose);
+
+  if (!open) return null;
+
   const processFile = async (file: File) => {
     setError('');
     const kind = detectDocumentKind(file);
     if (!kind) {
-      setError('Formato no admitido. Selecciona un archivo EPUB sin DRM, PDF con texto, TXT o MD.');
+      setError('Formato no admitido. Selecciona un archivo PDF, EPUB sin DRM, Word (.doc/.docx), TXT o MD.');
       return;
     }
     if (file.size > 40 * 1024 * 1024) {
@@ -83,14 +87,12 @@ export function UploadModal({ open, onClose, onSaveBook }: UploadModalProps) {
         parsedData = await parseDocumentFile(file);
       } catch (localErr) {
         const localMsg = localErr instanceof Error ? localErr.message : '';
-        // If DRM, scanned PDF, or invalid EPUB, surface that exact message immediately
-        if (
-          kind !== 'pdf' ||
-          /DRM|escaneado|vacío|inválido/i.test(localMsg)
-        ) {
+        const shouldUseServer =
+          localMsg === 'SERVER_DOC_REQUIRED' ||
+          (kind === 'pdf' && !/DRM|escaneado|vacío|inválido/i.test(localMsg));
+        if (!shouldUseServer) {
           throw localErr;
         }
-        // Optional server fallback for complex PDFs when available
         const formData = new FormData();
         formData.append('file', file);
         const res = await fetch('/api/parse-document', {
@@ -99,7 +101,9 @@ export function UploadModal({ open, onClose, onSaveBook }: UploadModalProps) {
         });
         const data = await readJsonResponse<ParsedDocument & { error?: string }>(
           res,
-          'No se pudo procesar este PDF. Verifica que contenga texto legible y no esté protegido.'
+          kind === 'doc'
+            ? 'No se pudo procesar este archivo Word (.doc). Intenta guardarlo como .docx o PDF.'
+            : 'No se pudo procesar este PDF. Verifica que contenga texto legible y no esté protegido.'
         );
         if (!res.ok) {
           throw new Error(data.error || 'No se pudo procesar el documento.');
@@ -183,8 +187,15 @@ export function UploadModal({ open, onClose, onSaveBook }: UploadModalProps) {
       role="dialog"
       aria-modal="true"
       aria-labelledby="upload-modal-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) handleClose();
+      }}
     >
-      <div className="w-full max-w-xl max-h-[90vh] overflow-y-auto bg-[#FAF8F4] dark:bg-[#1A1815] border border-[#E4DDD2] dark:border-[#2F2B26] p-6 sm:p-8 shadow-2xl">
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        className="w-full max-w-xl max-h-[90vh] overflow-y-auto bg-[#FAF8F4] dark:bg-[#1A1815] border border-[#E4DDD2] dark:border-[#2F2B26] p-6 sm:p-8 shadow-2xl outline-none"
+      >
         <div className="flex items-start justify-between gap-4 pb-5 border-b border-[#E4DDD2] dark:border-[#2F2B26]">
           <div>
             <h2
@@ -194,7 +205,7 @@ export function UploadModal({ open, onClose, onSaveBook }: UploadModalProps) {
               Subir libro o documento
             </h2>
             <p className="mt-1 text-xs sm:text-sm text-[#665F57] dark:text-[#9E978C]">
-              Admite PDF, EPUB sin DRM, TXT y MD (máx. 40 MB). Se procesa en tu dispositivo para lectura y narración sincronizada.
+              Admite PDF, EPUB sin DRM, Word (.doc y .docx), TXT y MD (máx. 40 MB). Se prepara para lectura y narración sincronizada.
             </p>
           </div>
           <button
@@ -233,15 +244,15 @@ export function UploadModal({ open, onClose, onSaveBook }: UploadModalProps) {
                 <>
                   <Upload className="h-6 w-6 mx-auto text-[#665F57] dark:text-[#9E978C]" />
                   <p className="mt-3 font-book text-base text-[#1C1917] dark:text-[#F1EDE5]">
-                    Arrastra tu archivo PDF o EPUB aquí
+                    Arrastra tu PDF, EPUB o archivo Word aquí
                   </p>
                   <p className="mt-1 text-xs text-[#665F57] dark:text-[#9E978C]">
-                    Los archivos PDF conservan además la vista original paralela durante la narración.
+                    Compatible con documentos .doc y .docx. Los PDF conservan además su vista original paralela.
                   </p>
                   <input
                     ref={inputRef}
                     type="file"
-                    accept=".pdf,.epub,.txt,.md,application/pdf,application/epub+zip,text/plain,text/markdown"
+                    accept=".pdf,.epub,.doc,.docx,.txt,.md,application/pdf,application/epub+zip,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/markdown"
                     className="sr-only"
                     onChange={(e) => {
                       const file = e.target.files?.[0];

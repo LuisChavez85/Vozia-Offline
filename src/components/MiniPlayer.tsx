@@ -15,11 +15,13 @@ interface MiniPlayerProps {
   chapterTitle: string;
   progressPercent: number;
   voiceId: VoiceId;
+  playbackRate: number;
   isPlaying: boolean;
   isLoading: boolean;
   onTogglePlay: () => void;
   onPrev: () => void;
   onNext: () => void;
+  onChangeSpeed: (rate: number) => void;
   onOpenReader: () => void;
   onDismiss: () => void;
 }
@@ -29,11 +31,13 @@ export function MiniPlayer({
   chapterTitle,
   progressPercent,
   voiceId,
+  playbackRate,
   isPlaying,
   isLoading,
   onTogglePlay,
   onPrev,
   onNext,
+  onChangeSpeed,
   onOpenReader,
   onDismiss,
 }: MiniPlayerProps) {
@@ -106,6 +110,21 @@ export function MiniPlayer({
         </div>
 
         <div className="hidden md:flex items-center gap-2 shrink-0">
+          <label htmlFor="mini-speed-select" className="sr-only">
+            Velocidad de narración
+          </label>
+          <select
+            id="mini-speed-select"
+            value={String(playbackRate)}
+            onChange={(e) => onChangeSpeed(Number(e.target.value))}
+            className="px-2 py-1.5 text-xs font-medium bg-[#FAF8F4] dark:bg-[#141311] border border-[#E4DDD2] dark:border-[#2F2B26] text-[#1C1917] dark:text-[#F1EDE5] tabular-nums outline-none"
+          >
+            {[0.75, 0.9, 1, 1.15, 1.25, 1.5, 1.75, 2].map((r) => (
+              <option key={r} value={String(r)}>
+                {r}×
+              </option>
+            ))}
+          </select>
           <button
             type="button"
             onClick={onOpenReader}

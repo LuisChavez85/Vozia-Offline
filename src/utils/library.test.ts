@@ -9,6 +9,7 @@ import {
   getContinueListeningBooks,
   getRemainingMinutes,
   groupBooksBySeries,
+  searchInBook,
   splitLongParagraph,
 } from './library';
 
@@ -164,4 +165,14 @@ test('getRemainingMinutes clamps values correctly', () => {
   assert.equal(getRemainingMinutes(100, 25), 75);
   assert.equal(getRemainingMinutes(100, 100), 0);
   assert.equal(getRemainingMinutes(100, 0), 100);
+});
+
+test('searchInBook finds case-insensitive matches with chapter context and respects min length', () => {
+  assert.deepEqual(searchInBook(sampleBooks[0].chapters, 'a'), []);
+  const hits = searchInBook(sampleBooks[0].chapters, 'TRES');
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].chapterIndex, 1);
+  assert.equal(hits[0].paragraphIndex, 0);
+  assert.equal(hits[0].chapterTitle, 'Capítulo II');
+  assert.ok(hits[0].snippet.includes('Párrafo tres.'));
 });

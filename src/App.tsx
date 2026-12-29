@@ -3,6 +3,7 @@ import { Header } from './components/Header';
 import { HomeView } from './components/HomeView';
 import { LibraryView } from './components/LibraryView';
 import { MiniPlayer } from './components/MiniPlayer';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { ReaderStudio } from './components/ReaderStudio';
 import { SeriesView } from './components/SeriesView';
 import { UploadModal } from './components/UploadModal';
@@ -20,10 +21,16 @@ import {
   type LibraryDensity,
   type ReaderSettings,
   type ReadingProgress,
-  type VoiceEngine,
   type WishlistEntry,
 } from './types';
-import { readJsonResponse } from './utils/http';
+import {
+  bindMediaSessionHandlers,
+  cacheBlobUrlWithLimit,
+  fetchTtsAudioBlobUrl,
+  SILENT_WAV_DATA_URI,
+  updateMediaSessionMetadata,
+  updateMediaSessionPosition,
+} from './utils/audioClient';
 import {
   calculateProgressPercent,
   getContinueListeningBooks,
@@ -52,21 +59,6 @@ import {
   saveUploadedBook,
   saveWishlist,
 } from './utils/storage';
-
-// Tiny valid silent WAV used to unlock HTMLAudioElement inside user gesture on mobile browsers
-const SILENT_WAV_DATA_URI =
-  'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
-
-function base64ToBlobUrl(base64: string, mimeType: string): string {
-  const binary = atob(base64);
-  const len = binary.length;
-  const bytes = new Uint8Array(len);
-  for (let i = 0; i < len; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  const blob = new Blob([bytes], { type: mimeType || 'audio/wav' });
-  return URL.createObjectURL(blob);
-}
 
 export default function App() {
   const [activeView, setActiveView] = useState<AppView>('home');
@@ -114,6 +106,7 @@ export default function App() {
   const inFlightTtsRef = useRef<Map<string, Promise<string>>>(new Map());
   const abortRef = useRef<AbortController | null>(null);
   const playTokenRef = useRef(0);
+  const pendingSeekRatioRef = useRef<number | null>(null);
   const isPlayingRef = useRef(false);
   isPlayingRef.current = isPlaying;
 
@@ -271,17 +264,16 @@ export default function App() {
       voice: string,
       style: string,
       language: string,
-      engine: 'local' | 'gemini',
       signal?: AbortSignal
     ): Promise<string> => {
-      const key = `${engine}|${voice}|${style}|${language}|${text}`;
+      const key = `local|${voice}|${style}|${language}|${text}`;
       const cached = audioCacheRef.current.get(key);
       if (cached) return cached;
 
       const existing = inFlightTtsRef.current.get(key);
       if (existing) return existing;
 
-      const timeoutMs = engine === 'local' ? 22000 : 13000;
+      const timeoutMs = 45000;
       const timeoutController = new AbortController();
       const timeoutId = window.setTimeout(() => timeoutController.abort(), timeoutMs);
       const onCallerAbort = () => timeoutController.abort();
@@ -289,42 +281,19 @@ export default function App() {
 
       const promise = (async () => {
         try {
-          const res = await fetch('/api/tts', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ text, voice, style, language, engine }),
+          const url = await fetchTtsAudioBlobUrl({
+            text,
+            voice,
+            style,
+            language,
             signal: timeoutController.signal,
           });
-          const data = await readJsonResponse<{
-            audioBase64?: string;
-            mimeType?: string;
-            error?: string;
-            code?: string;
-          }>(res, 'El servicio de voz no devolvió una respuesta válida.');
-          if (!res.ok || !data.audioBase64) {
-            const err = new Error(data.error || 'No se pudo sintetizar la voz.') as Error & {
-              status?: number;
-              code?: string;
-            };
-            err.status = res.status;
-            err.code = data.code;
-            throw err;
-          }
-          const url = base64ToBlobUrl(data.audioBase64, data.mimeType || 'audio/wav');
-          if (audioCacheRef.current.size > 60) {
-            const oldestKey = audioCacheRef.current.keys().next().value;
-            if (oldestKey) {
-              const oldUrl = audioCacheRef.current.get(oldestKey);
-              if (oldUrl) URL.revokeObjectURL(oldUrl);
-              audioCacheRef.current.delete(oldestKey);
-            }
-          }
-          audioCacheRef.current.set(key, url);
+          cacheBlobUrlWithLimit(audioCacheRef.current, key, url, 60);
           return url;
         } catch (err) {
           if (timeoutController.signal.aborted && !signal?.aborted) {
             const timeoutErr = new Error(
-              'La síntesis de voz tardó demasiado. Puedes continuar al instante con las voces neuronales integradas.'
+              'La síntesis de voz neuronal tardó demasiado. Pulsa reintentar.'
             ) as Error & { code?: string };
             timeoutErr.code = 'TIMEOUT';
             throw timeoutErr;
@@ -357,9 +326,11 @@ export default function App() {
       const token = playTokenRef.current;
       const sentences = splitIntoSentences(text);
       const sentenceWindows = computeSentenceWindows(sentences);
-      const lang = book.language === 'es' ? 'es-ES' : 'en-US';
-      setAudioProgressRatio(0);
-      setActiveSentenceIndex(0);
+      const lang = 'es-ES';
+      const initialRatio = pendingSeekRatioRef.current ?? 0;
+      pendingSeekRatioRef.current = null;
+      setAudioProgressRatio(initialRatio);
+      setActiveSentenceIndex(getActiveSentenceIndex(sentenceWindows, initialRatio));
       setIsPlaying(true);
 
       const handleAdvance = () => {
@@ -381,13 +352,10 @@ export default function App() {
         void playPosition(book, nextPos.ch, nextPos.p, currentSettings);
       };
 
-      const activeEngine: VoiceEngine =
-        currentSettings.voiceEngine === 'gemini' ? 'gemini' : 'local';
-
       // Unlock HTMLAudioElement synchronously inside user gesture for mobile autoplay
       unlockAudioElement();
 
-      // Primary neural TTS path ('local' Piper unlimited by default, or 'gemini' cloud)
+      // Unlimited local Piper neural TTS
       setIsLoadingAudio(true);
       const controller = new AbortController();
       abortRef.current = controller;
@@ -398,7 +366,6 @@ export default function App() {
           currentSettings.voiceId,
           currentSettings.narrationStyle,
           lang,
-          activeEngine,
           controller.signal
         );
         if (token !== playTokenRef.current) return;
@@ -417,6 +384,7 @@ export default function App() {
           const ratio = Math.max(0, Math.min(1, audio.currentTime / audio.duration));
           setAudioProgressRatio(ratio);
           setActiveSentenceIndex(getActiveSentenceIndex(sentenceWindows, ratio));
+          updateMediaSessionPosition(audio.duration, audio.currentTime, audio.playbackRate);
         };
         audio.onended = handleAdvance;
         audio.onerror = () => {
@@ -427,9 +395,12 @@ export default function App() {
         };
         setIsLoadingAudio(false);
         await audio.play();
+        if (initialRatio > 0 && audio.duration && Number.isFinite(audio.duration)) {
+          audio.currentTime = Math.max(0, Math.min(audio.duration - 0.05, initialRatio * audio.duration));
+        }
 
-        // Safe gapless prefetch for unlimited local neural voices only (never burns Gemini quota)
-        if (activeEngine === 'local') {
+        // Gapless prefetch only after current paragraph has started playing
+        if (token === playTokenRef.current) {
           const nextPos = getNextPosition(book, chIdx, pIdx);
           if (nextPos) {
             const nextText = book.chapters[nextPos.ch]?.paragraphs[nextPos.p]?.trim();
@@ -438,8 +409,7 @@ export default function App() {
                 nextText,
                 currentSettings.voiceId,
                 currentSettings.narrationStyle,
-                lang,
-                'local'
+                lang
               ).catch(() => {
                 // Silent prefetch failure
               });
@@ -452,41 +422,7 @@ export default function App() {
           err instanceof Error
             ? err.message
             : 'No se pudo conectar con la narración neuronal.';
-        const code = (err as { code?: string })?.code;
-
         setAudioError(message);
-        if (activeEngine === 'gemini' && (code === 'QUOTA_EXCEEDED' || code === 'MISSING_KEY' || code === 'TIMEOUT')) {
-          // Immediately play with free local neural voices when Gemini cloud quota is unavailable
-          try {
-            const localUrl = await fetchTtsUrl(
-              text,
-              currentSettings.voiceId,
-              currentSettings.narrationStyle,
-              lang,
-              'local',
-              controller.signal
-            );
-            if (token !== playTokenRef.current) return;
-            if (!audioRef.current) audioRef.current = new Audio();
-            const audio = audioRef.current;
-            audio.muted = false;
-            audio.src = localUrl;
-            audio.playbackRate = currentSettings.playbackRate;
-            audio.ontimeupdate = () => {
-              if (token !== playTokenRef.current || !audio.duration || !Number.isFinite(audio.duration)) return;
-              const ratio = Math.max(0, Math.min(1, audio.currentTime / audio.duration));
-              setAudioProgressRatio(ratio);
-              setActiveSentenceIndex(getActiveSentenceIndex(sentenceWindows, ratio));
-            };
-            audio.onended = handleAdvance;
-            setIsLoadingAudio(false);
-            await audio.play();
-            return;
-          } catch {
-            // Fall through to error notice
-          }
-        }
-
         setIsPlaying(false);
         setIsLoadingAudio(false);
       }
@@ -544,11 +480,6 @@ export default function App() {
       setActiveSentenceIndex(0);
       setAudioError('');
       setActiveBookId(book.id);
-      setSettings((prev) => ({
-        ...prev,
-        voiceId: book.defaultVoice || prev.voiceId,
-        preferOriginalPdf: false,
-      }));
     }
     setMiniPlayerVisible(true);
     setActiveView('reader');
@@ -590,16 +521,67 @@ export default function App() {
     if (next) handleSelectPosition(next.ch, next.p, isPlaying);
   }, [activeBook, chapterIndex, getNextPosition, handleSelectPosition, isPlaying, paragraphIndex]);
 
+  const handleSeekRatio = useCallback(
+    (rawRatio: number, startIfPaused = false) => {
+      const ratio = Math.max(0, Math.min(0.99, rawRatio));
+      const text = currentChapter?.paragraphs[paragraphIndex]?.trim() ?? '';
+      const windows = computeSentenceWindows(splitIntoSentences(text));
+      setAudioProgressRatio(ratio);
+      setActiveSentenceIndex(getActiveSentenceIndex(windows, ratio));
+      const audio = audioRef.current;
+      if (isPlayingRef.current && audio && audio.duration && Number.isFinite(audio.duration)) {
+        audio.currentTime = ratio * audio.duration;
+        updateMediaSessionPosition(audio.duration, audio.currentTime, audio.playbackRate);
+        return;
+      }
+      if (startIfPaused) {
+        pendingSeekRatioRef.current = ratio;
+        setMiniPlayerVisible(true);
+        void playPosition(activeBook, chapterIndex, paragraphIndex, settings);
+      } else {
+        pendingSeekRatioRef.current = ratio;
+      }
+    },
+    [activeBook, chapterIndex, currentChapter, paragraphIndex, playPosition, settings]
+  );
+
+  const handleMarkFinished = useCallback(() => {
+    stopAudioOutput();
+    setIsPlaying(false);
+    const lastCh = Math.max(0, activeBook.chapters.length - 1);
+    const lastP = Math.max(0, (activeBook.chapters[lastCh]?.paragraphs.length ?? 1) - 1);
+    setAudioProgressRatio(1);
+    setActiveSentenceIndex(0);
+    setProgressMap((prev) => ({
+      ...prev,
+      [activeBook.id]: {
+        chapterIndex: lastCh,
+        paragraphIndex: lastP,
+        percent: 100,
+        updatedAt: new Date().toISOString(),
+        finished: true,
+        archivedFromContinue: false,
+      },
+    }));
+  }, [activeBook, stopAudioOutput]);
+
+  const handleResetProgress = useCallback(() => {
+    stopAudioOutput();
+    setIsPlaying(false);
+    setAudioProgressRatio(0);
+    setActiveSentenceIndex(0);
+    pendingSeekRatioRef.current = null;
+    updateProgress(activeBook, 0, 0);
+  }, [activeBook, stopAudioOutput, updateProgress]);
+
   const handleSettingsChange = useCallback(
     (partial: Partial<ReaderSettings>) => {
       setSettings((prev) => {
         const next = { ...prev, ...partial };
-        // If user switches voice, engine, or narration style mid-playback, re-synthesize current paragraph immediately
+        // If user switches voice or narration style mid-playback, re-synthesize current paragraph immediately
         if (
           isPlayingRef.current &&
-          (partial.voiceId !== undefined ||
-            partial.narrationStyle !== undefined ||
-            partial.voiceEngine !== undefined)
+          (partial.voiceId !== undefined || partial.narrationStyle !== undefined)
         ) {
           void playPosition(activeBook, chapterIndex, paragraphIndex, next);
         }
@@ -651,6 +633,37 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [activeView, handleNextParagraph, handlePrevParagraph, handleTogglePlay]);
+
+  // Sync lock-screen / Bluetooth headset metadata & controls via Media Session API
+  useEffect(() => {
+    const state = isPlaying ? 'playing' : miniPlayerVisible ? 'paused' : 'none';
+    updateMediaSessionMetadata(
+      {
+        title: activeBook.title,
+        author: activeBook.author,
+        chapterTitle: currentChapter?.title ?? '',
+        coverUrl: activeBook.coverUrl,
+      },
+      state
+    );
+  }, [activeBook, currentChapter?.title, isPlaying, miniPlayerVisible]);
+
+  useEffect(() => {
+    return bindMediaSessionHandlers({
+      onPlay: () => {
+        if (!isPlayingRef.current) handleTogglePlay();
+      },
+      onPause: () => {
+        if (isPlayingRef.current) handleTogglePlay();
+      },
+      onPrev: handlePrevParagraph,
+      onNext: handleNextParagraph,
+      onStop: () => {
+        stopAudioOutput();
+        setIsPlaying(false);
+      },
+    });
+  }, [handleNextParagraph, handlePrevParagraph, handleTogglePlay, stopAudioOutput]);
 
   const handleSaveUploadedBook = async (book: BookItem, originalBlob?: Blob) => {
     await saveUploadedBook(book, originalBlob);
@@ -790,18 +803,9 @@ export default function App() {
             onDeleteBookmark={(id) =>
               setBookmarks((prev) => prev.filter((b) => b.id !== id))
             }
-            onEnableBrowserFallback={() => {
-              setAudioError('');
-              handleSettingsChange({ voiceEngine: 'local' });
-            }}
-            onRetryRealisticVoice={() => {
-              setAudioError('');
-              handleSettingsChange({ voiceEngine: 'gemini' });
-            }}
-            onChangeVoiceEngine={(engine: VoiceEngine) => {
-              setAudioError('');
-              handleSettingsChange({ voiceEngine: engine });
-            }}
+            onSeekRatio={handleSeekRatio}
+            onMarkFinished={handleMarkFinished}
+            onResetProgress={handleResetProgress}
           />
         )}
       </main>
@@ -810,7 +814,7 @@ export default function App() {
         <footer className="border-t border-[#E4DDD2] dark:border-[#2F2B26] py-8 px-5 sm:px-8">
           <div className="mx-auto max-w-[1280px] flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-[#665F57] dark:text-[#9E978C]">
             <p className="font-display text-lg font-medium text-[#1C1917] dark:text-[#F1EDE5]">
-              Folio
+              Vozia Offline
             </p>
             <div className="flex flex-wrap items-center gap-6">
               <button
@@ -839,6 +843,7 @@ export default function App() {
               >
                 Subir PDF / EPUB
               </button>
+              <PWAInstallButton />
             </div>
           </div>
         </footer>
@@ -850,11 +855,13 @@ export default function App() {
           chapterTitle={currentChapter?.title ?? ''}
           progressPercent={activeProgress.percent}
           voiceId={settings.voiceId}
+          playbackRate={settings.playbackRate}
           isPlaying={isPlaying}
           isLoading={isLoadingAudio}
           onTogglePlay={handleTogglePlay}
           onPrev={handlePrevParagraph}
           onNext={handleNextParagraph}
+          onChangeSpeed={(rate) => handleSettingsChange({ playbackRate: rate })}
           onOpenReader={() => setActiveView('reader')}
           onDismiss={() => {
             stopAudioOutput();

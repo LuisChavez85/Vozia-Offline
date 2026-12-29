@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { ConcurrencyLimiter, createAbortError } from './audioQueue';
 
 export interface PiperVoiceConfig {
   id: string;
@@ -10,7 +11,6 @@ export interface PiperVoiceConfig {
   gender: 'female' | 'male';
   accent: string;
   quality: 'alta' | 'media';
-  geminiFallback: 'Kore' | 'Zephyr' | 'Puck' | 'Fenrir';
   modelFile: string;
   modelUrl: string;
   configUrl: string;
@@ -20,14 +20,13 @@ export interface PiperVoiceConfig {
 const HF_BASE = 'https://huggingface.co';
 
 export const PIPER_VOICES: Record<string, PiperVoiceConfig> = {
-  // === 7 VOCES FEMENINAS ===
+  // === 10 VOCES FEMENINAS ===
   Kore: {
     id: 'Kore',
     name: 'Clara',
     gender: 'female',
     accent: 'México',
     quality: 'alta',
-    geminiFallback: 'Kore',
     modelFile: 'es_MX-claude-high.onnx',
     modelUrl: `${HF_BASE}/rhasspy/piper-voices/resolve/main/es/es_MX/claude/high/es_MX-claude-high.onnx`,
     configUrl: `${HF_BASE}/rhasspy/piper-voices/resolve/main/es/es_MX/claude/high/es_MX-claude-high.onnx.json`,
@@ -38,7 +37,6 @@ export const PIPER_VOICES: Record<string, PiperVoiceConfig> = {
     gender: 'female',
     accent: 'Argentina',
     quality: 'alta',
-    geminiFallback: 'Zephyr',
     modelFile: 'es_AR-daniela-high.onnx',
     modelUrl: `${HF_BASE}/rhasspy/piper-voices/resolve/main/es/es_AR/daniela/high/es_AR-daniela-high.onnx`,
     configUrl: `${HF_BASE}/rhasspy/piper-voices/resolve/main/es/es_AR/daniela/high/es_AR-daniela-high.onnx.json`,
@@ -49,7 +47,6 @@ export const PIPER_VOICES: Record<string, PiperVoiceConfig> = {
     gender: 'female',
     accent: 'España',
     quality: 'media',
-    geminiFallback: 'Zephyr',
     modelFile: 'dii_es-ES.onnx',
     modelUrl: `${HF_BASE}/OpenVoiceOS/phoonnx_es-ES_dii_espeak/resolve/main/dii_es-ES.onnx`,
     configUrl: `${HF_BASE}/OpenVoiceOS/phoonnx_es-ES_dii_espeak/resolve/main/dii_es-ES.piper.json`,
@@ -60,7 +57,6 @@ export const PIPER_VOICES: Record<string, PiperVoiceConfig> = {
     gender: 'female',
     accent: 'España',
     quality: 'media',
-    geminiFallback: 'Kore',
     modelFile: 'es_ES-sharvard-medium.onnx',
     modelUrl: `${HF_BASE}/rhasspy/piper-voices/resolve/main/es/es_ES/sharvard/medium/es_ES-sharvard-medium.onnx`,
     configUrl: `${HF_BASE}/rhasspy/piper-voices/resolve/main/es/es_ES/sharvard/medium/es_ES-sharvard-medium.onnx.json`,
@@ -72,7 +68,6 @@ export const PIPER_VOICES: Record<string, PiperVoiceConfig> = {
     gender: 'female',
     accent: 'Argentina',
     quality: 'media',
-    geminiFallback: 'Kore',
     modelFile: 'es_AR-julia.onnx',
     modelUrl: `${HF_BASE}/PabloLXX/piper-voice-es-ar-Julia-piper/resolve/main/es_Julia.onnx`,
     configUrl: `${HF_BASE}/PabloLXX/piper-voice-es-ar-Julia-piper/resolve/main/es_Julia.onnx.json`,
@@ -83,7 +78,6 @@ export const PIPER_VOICES: Record<string, PiperVoiceConfig> = {
     gender: 'female',
     accent: 'Colombia',
     quality: 'media',
-    geminiFallback: 'Zephyr',
     modelFile: 'dii_es-CO.onnx',
     modelUrl: `${HF_BASE}/OpenVoiceOS/phoonnx_es-CO_dii_espeak/resolve/main/dii_es-CO.onnx`,
     configUrl: `${HF_BASE}/OpenVoiceOS/phoonnx_es-CO_dii_espeak/resolve/main/dii_es-CO.piper.json`,
@@ -94,20 +88,48 @@ export const PIPER_VOICES: Record<string, PiperVoiceConfig> = {
     gender: 'female',
     accent: 'México',
     quality: 'alta',
-    geminiFallback: 'Kore',
     modelFile: 'es_MX-laura-high.onnx',
     modelUrl: `${HF_BASE}/HirCoir/Piper-TTS-Laura/resolve/main/es_MX-laura-high.onnx`,
     configUrl: `${HF_BASE}/HirCoir/Piper-TTS-Laura/resolve/main/es_MX-laura-high.onnx.json`,
   },
+  Alba: {
+    id: 'Alba',
+    name: 'Alba',
+    gender: 'female',
+    accent: 'España',
+    quality: 'media',
+    modelFile: 'es_ES-alba-mejor_mos-medium.onnx',
+    modelUrl: `${HF_BASE}/Dancenteno/voz-alba-piper/resolve/main/es_ES-alba-mejor_mos-medium.onnx`,
+    configUrl: `${HF_BASE}/Dancenteno/voz-alba-piper/resolve/main/es_ES-alba-mejor_mos-medium.onnx.json`,
+  },
+  Esther: {
+    id: 'Esther',
+    name: 'Esther',
+    gender: 'female',
+    accent: 'España',
+    quality: 'media',
+    modelFile: 'es_Esther.onnx',
+    modelUrl: `${HF_BASE}/PabloLXX/piper-voice-es-Esther/resolve/main/es_Esther.onnx`,
+    configUrl: `${HF_BASE}/PabloLXX/piper-voice-es-Esther/resolve/main/es_Esther.onnx.json`,
+  },
+  Angelina: {
+    id: 'Angelina',
+    name: 'Angelina',
+    gender: 'female',
+    accent: 'España',
+    quality: 'media',
+    modelFile: 'es_ES-angelina-e1199-medium.onnx',
+    modelUrl: `${HF_BASE}/Dancenteno/piper-es-angelina/resolve/main/es_ES-angelina-e1199-medium.onnx`,
+    configUrl: `${HF_BASE}/Dancenteno/piper-es-angelina/resolve/main/es_ES-angelina-e1199-medium.onnx.json`,
+  },
 
-  // === 7 VOCES MASCULINAS ===
+  // === 10 VOCES MASCULINAS ===
   Puck: {
     id: 'Puck',
     name: 'Diego',
     gender: 'male',
     accent: 'España',
     quality: 'media',
-    geminiFallback: 'Puck',
     modelFile: 'es_ES-davefx-medium.onnx',
     modelUrl: `${HF_BASE}/rhasspy/piper-voices/resolve/main/es/es_ES/davefx/medium/es_ES-davefx-medium.onnx`,
     configUrl: `${HF_BASE}/rhasspy/piper-voices/resolve/main/es/es_ES/davefx/medium/es_ES-davefx-medium.onnx.json`,
@@ -118,7 +140,6 @@ export const PIPER_VOICES: Record<string, PiperVoiceConfig> = {
     gender: 'male',
     accent: 'España',
     quality: 'media',
-    geminiFallback: 'Fenrir',
     modelFile: 'es_ES-sharvard-medium.onnx',
     modelUrl: `${HF_BASE}/rhasspy/piper-voices/resolve/main/es/es_ES/sharvard/medium/es_ES-sharvard-medium.onnx`,
     configUrl: `${HF_BASE}/rhasspy/piper-voices/resolve/main/es/es_ES/sharvard/medium/es_ES-sharvard-medium.onnx.json`,
@@ -130,7 +151,6 @@ export const PIPER_VOICES: Record<string, PiperVoiceConfig> = {
     gender: 'male',
     accent: 'España',
     quality: 'media',
-    geminiFallback: 'Fenrir',
     modelFile: 'es_ES-victor-medium.onnx',
     modelUrl: `${HF_BASE}/Dancenteno/piper-es-victor/resolve/main/es_ES-victor-mejor_mos-medium.onnx`,
     configUrl: `${HF_BASE}/Dancenteno/piper-es-victor/resolve/main/es_ES-victor-mejor_mos-medium.onnx.json`,
@@ -141,7 +161,6 @@ export const PIPER_VOICES: Record<string, PiperVoiceConfig> = {
     gender: 'male',
     accent: 'España',
     quality: 'alta',
-    geminiFallback: 'Puck',
     modelFile: 'es_ES-carlfm-high.onnx',
     modelUrl: `${HF_BASE}/friyin/vits-piper-es_ES-carlfm-high/resolve/main/es_ES-carlfm-high.onnx`,
     configUrl: `${HF_BASE}/friyin/vits-piper-es_ES-carlfm-high/resolve/main/es_ES-carlfm-high.onnx.json`,
@@ -152,7 +171,6 @@ export const PIPER_VOICES: Record<string, PiperVoiceConfig> = {
     gender: 'male',
     accent: 'Colombia',
     quality: 'media',
-    geminiFallback: 'Fenrir',
     modelFile: 'miro_es-CO.onnx',
     modelUrl: `${HF_BASE}/OpenVoiceOS/phoonnx_es-CO_miro_espeak/resolve/main/miro_es-CO.onnx`,
     configUrl: `${HF_BASE}/OpenVoiceOS/phoonnx_es-CO_miro_espeak/resolve/main/miro_es-CO.piper.json`,
@@ -163,7 +181,6 @@ export const PIPER_VOICES: Record<string, PiperVoiceConfig> = {
     gender: 'male',
     accent: 'México',
     quality: 'media',
-    geminiFallback: 'Puck',
     modelFile: 'es_MX-adolfo.onnx',
     modelUrl: `${HF_BASE}/PabloLXX/piper-voice-es-Adolfo-piper/resolve/main/es_MX_Adolfo.onnx`,
     configUrl: `${HF_BASE}/PabloLXX/piper-voice-es-Adolfo-piper/resolve/main/es_MX_Adolfo.onnx.json`,
@@ -174,18 +191,43 @@ export const PIPER_VOICES: Record<string, PiperVoiceConfig> = {
     gender: 'male',
     accent: 'España',
     quality: 'media',
-    geminiFallback: 'Fenrir',
     modelFile: 'miro_es-ES.onnx',
     modelUrl: `${HF_BASE}/OpenVoiceOS/pipertts_es-ES_miro/resolve/main/miro_es-ES.onnx`,
     configUrl: `${HF_BASE}/OpenVoiceOS/pipertts_es-ES_miro/resolve/main/miro_es-ES.onnx.json`,
   },
+  Bruno: {
+    id: 'Bruno',
+    name: 'Bruno',
+    gender: 'male',
+    accent: 'España',
+    quality: 'media',
+    modelFile: 'es_ES-bruno-ultimo-medium.onnx',
+    modelUrl: `${HF_BASE}/Dancenteno/voz-bruno-piper/resolve/main/es_ES-bruno-ultimo-medium.onnx`,
+    configUrl: `${HF_BASE}/Dancenteno/voz-bruno-piper/resolve/main/es_ES-bruno-ultimo-medium.onnx.json`,
+  },
+  Rodrigo: {
+    id: 'Rodrigo',
+    name: 'Rodrigo',
+    gender: 'male',
+    accent: 'España',
+    quality: 'media',
+    modelFile: 'es_ES-lider-mejor_mos-medium.onnx',
+    modelUrl: `${HF_BASE}/Dancenteno/voz-lider-piper/resolve/main/es_ES-lider-mejor_mos-medium.onnx`,
+    configUrl: `${HF_BASE}/Dancenteno/voz-lider-piper/resolve/main/es_ES-lider-mejor_mos-medium.onnx.json`,
+  },
+  Martin: {
+    id: 'Martin',
+    name: 'Martín',
+    gender: 'male',
+    accent: 'España',
+    quality: 'media',
+    modelFile: 'es_ES-atlas-mejor_mos-medium.onnx',
+    modelUrl: `${HF_BASE}/Dancenteno/voz-atlas-piper/resolve/main/es_ES-atlas-mejor_mos-medium.onnx`,
+    configUrl: `${HF_BASE}/Dancenteno/voz-atlas-piper/resolve/main/es_ES-atlas-mejor_mos-medium.onnx.json`,
+  },
 };
 
 export const ALLOWED_PIPER_VOICE_IDS = new Set(Object.keys(PIPER_VOICES));
-
-export function resolveGeminiVoice(voiceId: string): 'Kore' | 'Zephyr' | 'Puck' | 'Fenrir' {
-  return PIPER_VOICES[voiceId]?.geminiFallback ?? 'Kore';
-}
 
 const PIPER_BASE_DIR = path.join(os.tmpdir(), 'folio-piper');
 const PIPER_BIN_DIR = path.join(PIPER_BASE_DIR, 'piper');
@@ -201,18 +243,30 @@ const STYLE_PROSODY: Record<string, { lengthScale: number; noiseScale: number; n
   expresiva: { lengthScale: 0.96, noiseScale: 0.78, noiseW: 0.9 },
 };
 
+const PIPER_MAX_CONCURRENT = 2;
+const piperLimiter = new ConcurrencyLimiter(PIPER_MAX_CONCURRENT);
 let binaryEnsurePromise: Promise<void> | null = null;
 const modelEnsurePromises = new Map<string, Promise<void>>();
 
 async function downloadToFile(url: string, destPath: string): Promise<void> {
   const tmpPath = `${destPath}.${process.pid}.${Date.now()}.tmp`;
-  const res = await fetch(url, { redirect: 'follow' });
-  if (!res.ok) {
-    throw new Error(`No se pudo descargar ${path.basename(destPath)} (HTTP ${res.status}).`);
+  let lastStatus = 0;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const res = await fetch(url, { redirect: 'follow' });
+    if (res.ok) {
+      const arrayBuffer = await res.arrayBuffer();
+      fs.writeFileSync(tmpPath, Buffer.from(arrayBuffer));
+      fs.renameSync(tmpPath, destPath);
+      return;
+    }
+    lastStatus = res.status;
+    if ((res.status === 429 || res.status >= 500) && attempt < 2) {
+      await new Promise((resolve) => setTimeout(resolve, 1200 * (attempt + 1)));
+      continue;
+    }
+    break;
   }
-  const arrayBuffer = await res.arrayBuffer();
-  fs.writeFileSync(tmpPath, Buffer.from(arrayBuffer));
-  fs.renameSync(tmpPath, destPath);
+  throw new Error(`No se pudo descargar ${path.basename(destPath)} (HTTP ${lastStatus}).`);
 }
 
 function patchPhonemeConfigIfNeeded(jsonPath: string): void {
@@ -307,15 +361,25 @@ export function getPiperVoicesStatus() {
   });
 }
 
-export async function synthesizeWithPiper(
+export async function synthesizeWithPiperBuffer(
   text: string,
   voiceId: string,
-  styleKey: string
-): Promise<{ audioBase64: string; mimeType: string; voiceName: string; accent: string }> {
+  styleKey: string,
+  signal?: AbortSignal
+): Promise<{ wavBuffer: Buffer; mimeType: string; voiceName: string; accent: string }> {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+
   const voice = PIPER_VOICES[voiceId] ?? PIPER_VOICES.Kore;
   await ensurePiperBinary();
   const { onnxPath } = await ensureModel(voice);
 
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+
+  const lease = await piperLimiter.acquire(signal);
   const prosody = STYLE_PROSODY[styleKey] ?? STYLE_PROSODY.literaria;
   const tmpWav = path.join(
     os.tmpdir(),
@@ -340,6 +404,10 @@ export async function synthesizeWithPiper(
   }
 
   try {
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+
     await new Promise<void>((resolve, reject) => {
       const proc = spawn(PIPER_BIN, args, {
         env: {
@@ -352,22 +420,56 @@ export async function synthesizeWithPiper(
       });
 
       let stderr = '';
+      let settled = false;
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (signal && onAbort) {
+          signal.removeEventListener('abort', onAbort);
+        }
+        if (err) reject(err);
+        else resolve();
+      };
+
+      const onAbort = () => {
+        try {
+          proc.kill('SIGTERM');
+          setTimeout(() => {
+            try {
+              if (!proc.killed) proc.kill('SIGKILL');
+            } catch {
+              // Already exited
+            }
+          }, 250).unref?.();
+        } catch {
+          // Already exited
+        }
+        finish(createAbortError());
+      };
+
+      if (signal) {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
       const timer = setTimeout(() => {
-        proc.kill('SIGKILL');
-        reject(new Error('La voz neuronal local tardó demasiado en responder.'));
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // Already exited
+        }
+        finish(new Error('La voz neuronal local tardó demasiado en responder.'));
       }, 22000);
 
       proc.stderr.on('data', (chunk) => {
         stderr += String(chunk);
       });
       proc.on('error', (err) => {
-        clearTimeout(timer);
-        reject(err);
+        finish(err);
       });
       proc.on('close', (code) => {
-        clearTimeout(timer);
-        if (code === 0) resolve();
-        else reject(new Error(stderr.trim() || `Piper salió con código ${code}.`));
+        if (code === 0) finish();
+        else finish(new Error(stderr.trim() || `Piper salió con código ${code}.`));
       });
 
       proc.stdin.write(text, 'utf8');
@@ -380,16 +482,32 @@ export async function synthesizeWithPiper(
     }
 
     return {
-      audioBase64: buf.toString('base64'),
+      wavBuffer: buf,
       mimeType: 'audio/wav',
       voiceName: voice.name,
       accent: voice.accent,
     };
   } finally {
+    lease.release();
     try {
       fs.rmSync(tmpWav, { force: true });
     } catch {
       // Ignore cleanup failure
     }
   }
+}
+
+export async function synthesizeWithPiper(
+  text: string,
+  voiceId: string,
+  styleKey: string,
+  signal?: AbortSignal
+): Promise<{ audioBase64: string; mimeType: string; voiceName: string; accent: string }> {
+  const res = await synthesizeWithPiperBuffer(text, voiceId, styleKey, signal);
+  return {
+    audioBase64: res.wavBuffer.toString('base64'),
+    mimeType: res.mimeType,
+    voiceName: res.voiceName,
+    accent: res.accent,
+  };
 }

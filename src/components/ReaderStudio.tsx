@@ -2,6 +2,7 @@ import {
   ArrowLeft,
   Bookmark as BookmarkIcon,
   BookOpen,
+  Check,
   ChevronDown,
   ChevronUp,
   Clock,
@@ -13,13 +14,15 @@ import {
   Pause,
   Play,
   Plus,
+  RotateCcw,
+  Search,
   SkipBack,
   SkipForward,
   Trash2,
   Volume2,
   X,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   NARRATION_STYLES,
   VOICE_OPTIONS,
@@ -27,12 +30,16 @@ import {
   type Bookmark,
   type NarrationStyle,
   type ReaderSettings,
-  type VoiceEngine,
 } from '../types';
 import { readJsonResponse } from '../utils/http';
-import { buildSpoilerFreeExcerpt, getFormatLabel } from '../utils/library';
-import { splitIntoSentences } from '../utils/readingHighlight';
+import {
+  buildSpoilerFreeExcerpt,
+  getFormatLabel,
+  searchInBook,
+} from '../utils/library';
+import { computeSentenceWindows, splitIntoSentences } from '../utils/readingHighlight';
 import { loadOriginalFileBlob } from '../utils/storage';
+import { useModalA11y } from '../utils/useModalA11y';
 import { VoicePicker } from './VoicePicker';
 
 interface ReaderStudioProps {
@@ -58,9 +65,9 @@ interface ReaderStudioProps {
   onSetSleepTimer: (mode: 'off' | '15' | '30' | '45' | 'chapter') => void;
   onAddBookmark: (note: string) => void;
   onDeleteBookmark: (id: string) => void;
-  onEnableBrowserFallback: () => void;
-  onRetryRealisticVoice: () => void;
-  onChangeVoiceEngine: (engine: VoiceEngine) => void;
+  onSeekRatio: (ratio: number, startIfPaused?: boolean) => void;
+  onMarkFinished: () => void;
+  onResetProgress: () => void;
 }
 
 type SideTab = 'chapters' | 'bookmarks' | 'summary';
@@ -89,9 +96,9 @@ export function ReaderStudio({
   onSetSleepTimer,
   onAddBookmark,
   onDeleteBookmark,
-  onEnableBrowserFallback,
-  onRetryRealisticVoice,
-  onChangeVoiceEngine,
+  onSeekRatio,
+  onMarkFinished,
+  onResetProgress,
 }: ReaderStudioProps) {
   const [sideTab, setSideTab] = useState<SideTab>('chapters');
   const [showAudioControls, setShowAudioControls] = useState(true);
@@ -100,10 +107,20 @@ export function ReaderStudio({
   const [pdfUrl, setPdfUrl] = useState<string | null>(null);
   const [bookmarkNote, setBookmarkNote] = useState('');
   const [showBookmarkForm, setShowBookmarkForm] = useState(false);
+  const [bookSearchQuery, setBookSearchQuery] = useState('');
 
   const [summary, setSummary] = useState('');
   const [summaryLoading, setSummaryLoading] = useState(false);
   const [summaryError, setSummaryError] = useState('');
+
+  const voiceDialogRef = useRef<HTMLDivElement>(null);
+  const closeVoiceModal = useCallback(() => setShowVoiceModal(false), []);
+  useModalA11y(showVoiceModal, voiceDialogRef, closeVoiceModal);
+
+  const searchResults = useMemo(
+    () => searchInBook(book.chapters, bookSearchQuery, 30),
+    [book.chapters, bookSearchQuery]
+  );
 
   const activeSentenceRef = useRef<HTMLSpanElement | null>(null);
   const activeParaRef = useRef<HTMLParagraphElement | null>(null);
@@ -438,7 +455,7 @@ export function ReaderStudio({
           </div>
         )}
 
-        {/* Inline audio notice with clear 1-click engine switch (inside sticky header so auto-scroll never hides it) */}
+        {/* Inline audio notice (inside sticky header so auto-scroll never hides it) */}
         {audioError && (
           <div
             role="alert"
@@ -446,25 +463,13 @@ export function ReaderStudio({
           >
             <div className="mx-auto max-w-[1440px] flex flex-wrap items-center justify-between gap-2.5">
               <span>{audioError}</span>
-              <div className="flex items-center gap-3 shrink-0">
-                {settings.voiceEngine === 'gemini' ? (
-                  <button
-                    type="button"
-                    onClick={onEnableBrowserFallback}
-                    className="font-medium underline whitespace-nowrap shrink-0"
-                  >
-                    Usar voces neurales gratis
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={onRetryRealisticVoice}
-                    className="font-medium underline whitespace-nowrap shrink-0"
-                  >
-                    Probar IA en la nube
-                  </button>
-                )}
-              </div>
+              <button
+                type="button"
+                onClick={onTogglePlay}
+                className="font-medium underline whitespace-nowrap shrink-0"
+              >
+                Reintentar
+              </button>
             </div>
           </div>
         )}
@@ -515,8 +520,7 @@ export function ReaderStudio({
               <div className="mx-auto max-w-[66ch]">
                 <header className="mb-9 pb-5 border-b border-[#E4DDD2] dark:border-[#2F2B26]">
                   <p className="text-xs tracking-[0.14em] uppercase text-[#665F57] dark:text-[#9E978C]">
-                    {book.author} · {activeVoice.gender === 'female' ? 'Voz femenina' : 'Voz masculina'}: {activeVoice.name} ({activeVoice.accent})
-                    {settings.voiceEngine === 'gemini' ? ' · IA nube' : ' · neuronal'}
+                    {book.author} · {activeVoice.gender === 'female' ? 'Voz femenina' : 'Voz masculina'}: {activeVoice.name} ({activeVoice.accent}) · neuronal
                   </p>
                   <h2 className="mt-2 font-display text-3xl sm:text-4xl font-medium text-[#1C1917] dark:text-[#F1EDE5]">
                     {currentChapter?.title}
@@ -553,6 +557,9 @@ export function ReaderStudio({
                       const sentences = isActivePara
                         ? splitIntoSentences(paragraph)
                         : [];
+                      const sentenceWindows = isActivePara
+                        ? computeSentenceWindows(sentences)
+                        : [];
 
                       return (
                         <p
@@ -584,7 +591,13 @@ export function ReaderStudio({
                                   <span
                                     key={`${pIdx}-${sIdx}`}
                                     ref={isActiveSentence ? activeSentenceRef : null}
-                                    className={`transition-colors duration-200 ${
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      const win = sentenceWindows[sIdx];
+                                      if (win) onSeekRatio(win.startRatio, true);
+                                    }}
+                                    title="Pulsa para escuchar desde esta frase"
+                                    className={`transition-colors duration-200 hover:bg-[#1B4332]/12 dark:hover:bg-[#C8A878]/20 ${
                                       isActiveSentence
                                         ? 'bg-[#1B4332]/20 dark:bg-[#C8A878]/32 text-[#12100E] dark:text-[#FFFDF8] rounded-[3px] px-0.5 py-[1px]'
                                         : isPausedTarget
@@ -600,7 +613,10 @@ export function ReaderStudio({
                                 );
                               })}
 
-                              <span className="mt-2.5 flex items-center justify-between gap-2 text-[11px] font-sans tracking-[0.06em] uppercase text-[#1B4332] dark:text-[#C8A878]">
+                              <span
+                                onClick={(e) => e.stopPropagation()}
+                                className="mt-2.5 flex items-center justify-between gap-2 text-[11px] font-sans tracking-[0.06em] uppercase text-[#1B4332] dark:text-[#C8A878]"
+                              >
                                 <span>
                                   {isLoadingAudio
                                     ? 'Preparando narración...'
@@ -608,23 +624,29 @@ export function ReaderStudio({
                                       ? `Leyendo · ${activeVoice.name}`
                                       : 'Punto actual de lectura'}
                                 </span>
-                                {isPlaying && (
-                                  <span className="tabular-nums opacity-80">
-                                    {Math.round(audioProgressRatio * 100)}%
-                                  </span>
-                                )}
+                                <span className="tabular-nums opacity-80">
+                                  {Math.round(audioProgressRatio * 100)}%
+                                </span>
                               </span>
 
-                              {isPlaying && (
-                                <span
-                                  aria-hidden="true"
-                                  className="mt-1.5 block h-[2px] w-full bg-[#1B4332]/12 dark:bg-[#C8A878]/15 overflow-hidden"
+                              {(isPlaying || audioProgressRatio > 0) && (
+                                <div
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="mt-1.5 flex items-center"
                                 >
-                                  <span
-                                    className="block h-full bg-[#1B4332] dark:bg-[#C8A878] transition-all duration-200"
-                                    style={{ width: `${Math.max(4, Math.round(audioProgressRatio * 100))}%` }}
+                                  <input
+                                    type="range"
+                                    min={0}
+                                    max={100}
+                                    step={1}
+                                    value={Math.round(audioProgressRatio * 100)}
+                                    onChange={(e) =>
+                                      onSeekRatio(Number(e.target.value) / 100, false)
+                                    }
+                                    aria-label="Posición dentro del párrafo actual"
+                                    className="w-full h-1.5 cursor-pointer accent-[#1B4332] dark:accent-[#C8A878] bg-[#1B4332]/15 dark:bg-[#C8A878]/20 rounded-none"
                                   />
-                                </span>
+                                </div>
                               )}
                             </>
                           ) : (
@@ -735,29 +757,76 @@ export function ReaderStudio({
 
             <div className="p-5 max-h-[calc(100vh-200px)] overflow-y-auto">
               {sideTab === 'chapters' && (
-                <ul className="divide-y divide-[#E4DDD2]/70 dark:divide-[#2F2B26]/70">
-                  {book.chapters.map((ch, idx) => {
-                    const active = idx === chapterIndex;
-                    return (
-                      <li key={ch.id}>
-                        <button
-                          type="button"
-                          onClick={() => onSelectPosition(idx, 0, isPlaying)}
-                          className={`w-full text-left py-3 transition-colors flex items-baseline gap-2.5 ${
-                            active
-                              ? 'text-[#1B4332] dark:text-[#C8A878] font-medium'
-                              : 'text-[#665F57] dark:text-[#9E978C] hover:text-[#1C1917] dark:hover:text-[#F1EDE5]'
-                          }`}
-                        >
-                          <span className="text-[11px] tabular-nums shrink-0">
-                            {String(idx + 1).padStart(2, '0')}.
-                          </span>
-                          <span className="text-sm leading-snug">{ch.title}</span>
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
+                <div className="space-y-4">
+                  <div className="relative">
+                    <Search className="pointer-events-none h-3.5 w-3.5 text-[#665F57] dark:text-[#9E978C] absolute left-2.5 top-1/2 -translate-y-1/2" />
+                    <label htmlFor="in-book-search" className="sr-only">
+                      Buscar dentro del libro
+                    </label>
+                    <input
+                      id="in-book-search"
+                      type="search"
+                      value={bookSearchQuery}
+                      onChange={(e) => setBookSearchQuery(e.target.value)}
+                      placeholder="Buscar palabra en el libro..."
+                      className="w-full pl-8 pr-3 py-1.5 text-xs bg-[#FAF8F4] dark:bg-[#141311] border border-[#E4DDD2] dark:border-[#2F2B26] text-[#1C1917] dark:text-[#F1EDE5] placeholder:text-[#665F57]/70 dark:placeholder:text-[#9E978C]/70 focus:border-[#1B4332] dark:focus:border-[#C8A878] outline-none"
+                    />
+                  </div>
+
+                  {bookSearchQuery.trim().length >= 2 ? (
+                    searchResults.length === 0 ? (
+                      <p className="text-xs text-[#665F57] dark:text-[#9E978C] py-3">
+                        No se encontraron coincidencias para «{bookSearchQuery.trim()}».
+                      </p>
+                    ) : (
+                      <ul className="divide-y divide-[#E4DDD2]/70 dark:divide-[#2F2B26]/70">
+                        {searchResults.map((hit, i) => (
+                          <li key={`${hit.chapterIndex}-${hit.paragraphIndex}-${i}`}>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onSelectPosition(hit.chapterIndex, hit.paragraphIndex, false);
+                                setBookSearchQuery('');
+                              }}
+                              className="w-full text-left py-2.5 hover:text-[#1B4332] dark:hover:text-[#C8A878] transition-colors"
+                            >
+                              <p className="text-[11px] font-medium text-[#1B4332] dark:text-[#C8A878]">
+                                {hit.chapterTitle}
+                              </p>
+                              <p className="mt-0.5 text-xs font-book text-[#1C1917] dark:text-[#F1EDE5] line-clamp-2">
+                                {hit.snippet}
+                              </p>
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )
+                  ) : (
+                    <ul className="divide-y divide-[#E4DDD2]/70 dark:divide-[#2F2B26]/70">
+                      {book.chapters.map((ch, idx) => {
+                        const active = idx === chapterIndex;
+                        return (
+                          <li key={ch.id}>
+                            <button
+                              type="button"
+                              onClick={() => onSelectPosition(idx, 0, isPlaying)}
+                              className={`w-full text-left py-3 transition-colors flex items-baseline gap-2.5 ${
+                                active
+                                  ? 'text-[#1B4332] dark:text-[#C8A878] font-medium'
+                                  : 'text-[#665F57] dark:text-[#9E978C] hover:text-[#1C1917] dark:hover:text-[#F1EDE5]'
+                              }`}
+                            >
+                              <span className="text-[11px] tabular-nums shrink-0">
+                                {String(idx + 1).padStart(2, '0')}.
+                              </span>
+                              <span className="text-sm leading-snug">{ch.title}</span>
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
               )}
 
               {sideTab === 'bookmarks' && (
@@ -875,6 +944,34 @@ export function ReaderStudio({
                     Sans moderna
                   </button>
                 </div>
+                <div className="pt-1">
+                  <p className="text-[11px] text-[#665F57] dark:text-[#9E978C] mb-1.5">
+                    Interlineado
+                  </p>
+                  <div className="grid grid-cols-3 gap-1 p-0.5 bg-[#EAE5DC] dark:bg-[#141311]">
+                    {[
+                      { value: 1.55, label: 'Compacto' },
+                      { value: 1.85, label: 'Normal' },
+                      { value: 2.15, label: 'Amplio' },
+                    ].map((opt) => {
+                      const active = Math.abs(settings.lineHeight - opt.value) < 0.1;
+                      return (
+                        <button
+                          key={opt.label}
+                          type="button"
+                          onClick={() => onSettingsChange({ lineHeight: opt.value })}
+                          className={`py-1.5 text-[11px] transition-colors ${
+                            active
+                              ? 'bg-[#FAF8F4] dark:bg-[#25221E] text-[#1C1917] dark:text-[#F1EDE5] font-medium'
+                              : 'text-[#665F57] dark:text-[#9E978C]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
                 <label className="flex items-center gap-2 text-xs text-[#665F57] dark:text-[#9E978C] pt-1">
                   <input
                     type="checkbox"
@@ -886,6 +983,25 @@ export function ReaderStudio({
                   />
                   Seguir la lectura al narrar
                 </label>
+
+                <div className="pt-3 border-t border-[#E4DDD2]/70 dark:border-[#2F2B26]/70 flex flex-col gap-1.5">
+                  <button
+                    type="button"
+                    onClick={onMarkFinished}
+                    className="inline-flex items-center gap-1.5 text-xs text-[#1B4332] dark:text-[#C8A878] hover:underline w-fit"
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                    Marcar como terminado
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onResetProgress}
+                    className="inline-flex items-center gap-1.5 text-xs text-[#665F57] dark:text-[#9E978C] hover:text-[#1C1917] dark:hover:text-[#F1EDE5] w-fit"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    Reiniciar lectura
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -928,8 +1044,15 @@ export function ReaderStudio({
           role="dialog"
           aria-modal="true"
           aria-labelledby="voice-modal-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) closeVoiceModal();
+          }}
         >
-          <div className="w-full max-w-2xl max-h-[88vh] overflow-y-auto bg-[#FAF8F4] dark:bg-[#1A1815] border border-[#E4DDD2] dark:border-[#2F2B26] p-6 sm:p-8 shadow-2xl">
+          <div
+            ref={voiceDialogRef}
+            tabIndex={-1}
+            className="w-full max-w-2xl max-h-[88vh] overflow-y-auto bg-[#FAF8F4] dark:bg-[#1A1815] border border-[#E4DDD2] dark:border-[#2F2B26] p-6 sm:p-8 shadow-2xl outline-none"
+          >
             <div className="flex items-start justify-between gap-4 pb-4 border-b border-[#E4DDD2] dark:border-[#2F2B26]">
               <div>
                 <h2
@@ -955,10 +1078,8 @@ export function ReaderStudio({
             <div className="pt-6">
               <VoicePicker
                 selectedVoice={settings.voiceId}
-                voiceEngine={settings.voiceEngine}
                 narrationStyle={settings.narrationStyle}
                 onBeforePreview={onPauseForPreview}
-                onChangeEngine={onChangeVoiceEngine}
                 onSelect={(voiceId) => onSettingsChange({ voiceId })}
               />
             </div>

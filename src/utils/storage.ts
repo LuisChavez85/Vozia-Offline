@@ -148,18 +148,14 @@ export const DEFAULT_READER_SETTINGS: ReaderSettings = {
   narrationStyle: 'literaria',
   playbackRate: 1.0,
   autoScroll: true,
-  preferOriginalPdf: false,
-  voiceEngine: 'local',
 };
 
 const VALID_VOICE_IDS = new Set<string>(VOICE_OPTIONS.map((v) => v.id));
 
 export function loadReaderSettings(): ReaderSettings {
-  const raw = safeReadJson<Partial<ReaderSettings> & { useBrowserFallback?: boolean }>(
-    KEYS.settings,
-    {}
-  );
-  const voiceEngine = raw.voiceEngine === 'gemini' ? 'gemini' : 'local';
+  const raw = safeReadJson<
+    Partial<ReaderSettings> & { useBrowserFallback?: boolean; voiceEngine?: string }
+  >(KEYS.settings, {});
   const rawVoice: string = typeof raw.voiceId === 'string' ? raw.voiceId : 'Kore';
   const voiceId: VoiceId =
     rawVoice === 'Charon'
@@ -168,10 +164,20 @@ export function loadReaderSettings(): ReaderSettings {
         ? (rawVoice as VoiceId)
         : 'Kore';
   return {
-    ...DEFAULT_READER_SETTINGS,
-    ...raw,
+    fontSize: typeof raw.fontSize === 'number' ? raw.fontSize : DEFAULT_READER_SETTINGS.fontSize,
+    lineHeight:
+      typeof raw.lineHeight === 'number' ? raw.lineHeight : DEFAULT_READER_SETTINGS.lineHeight,
+    fontFamily: raw.fontFamily === 'sans' ? 'sans' : 'lora',
     voiceId,
-    voiceEngine,
+    narrationStyle:
+      raw.narrationStyle === 'serena' || raw.narrationStyle === 'expresiva'
+        ? raw.narrationStyle
+        : 'literaria',
+    playbackRate:
+      typeof raw.playbackRate === 'number'
+        ? raw.playbackRate
+        : DEFAULT_READER_SETTINGS.playbackRate,
+    autoScroll: typeof raw.autoScroll === 'boolean' ? raw.autoScroll : true,
   };
 }
 

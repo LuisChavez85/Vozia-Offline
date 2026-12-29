@@ -137,12 +137,59 @@ function getPosixDirname(p: string): string {
   return idx === -1 ? '' : p.slice(0, idx);
 }
 
+export const EPUB_MAX_ENTRIES = 2000;
+export const EPUB_MAX_UNCOMPRESSED_BYTES = 150 * 1024 * 1024;
+export const EPUB_MAX_ENTRY_TEXT_BYTES = 10 * 1024 * 1024;
+
+interface ZipObjectInternalData {
+  _data?: {
+    uncompressedSize?: number;
+  };
+}
+
+export function validateEpubZipSafety(
+  zip: JSZip,
+  limits = {
+    maxEntries: EPUB_MAX_ENTRIES,
+    maxUncompressedBytes: EPUB_MAX_UNCOMPRESSED_BYTES,
+    maxEntryTextBytes: EPUB_MAX_ENTRY_TEXT_BYTES,
+  }
+): void {
+  const names = Object.keys(zip.files);
+  if (names.length > limits.maxEntries) {
+    throw new Error(
+      'Este archivo EPUB contiene demasiados elementos internos y no se puede procesar de forma segura.'
+    );
+  }
+
+  let totalUncompressed = 0;
+  for (const name of names) {
+    const entry = zip.files[name];
+    if (entry.dir) continue;
+    const rawSize = (entry as unknown as ZipObjectInternalData)._data?.uncompressedSize;
+    if (typeof rawSize === 'number' && Number.isFinite(rawSize) && rawSize > 0) {
+      totalUncompressed += rawSize;
+      if (totalUncompressed > limits.maxUncompressedBytes) {
+        throw new Error(
+          'Este archivo EPUB supera el tamaño descomprimido permitido y se rechazó por seguridad.'
+        );
+      }
+      if (/\.(xhtml|html|htm|xml|opf)$/i.test(name) && rawSize > limits.maxEntryTextBytes) {
+        throw new Error(
+          'Un capítulo de este EPUB es demasiado grande para procesarse de forma segura.'
+        );
+      }
+    }
+  }
+}
+
 export async function parseEpubBytes(
   bytes: ArrayBuffer | Uint8Array,
   fileName: string
 ): Promise<ParsedDocument> {
   const baseTitle = deriveBaseTitle(fileName);
   const zip = await JSZip.loadAsync(bytes);
+  validateEpubZipSafety(zip);
 
   // Detect Adobe / Readium / LCP DRM protection early with a friendly message
   const encryptionFile = findZipEntry(zip, 'META-INF/encryption.xml');
@@ -425,12 +472,157 @@ export async function parsePdfClient(
   };
 }
 
-export function detectDocumentKind(file: File): 'pdf' | 'epub' | 'txt' | null {
+export function stripRtfToText(rtf: string): string {
+  return rtf
+    .replace(/\{\\(?:fonttbl|colortbl|stylesheet|info|header|footer|pict|object|xmlnstbl)[^{}]*(?:\{[^{}]*\}[^{}]*)*\}/gi, ' ')
+    .replace(/\\par[d]?\b|\\line\b/gi, '\n\n')
+    .replace(/\\tab\b/gi, ' ')
+    .replace(/\\'([0-9a-f]{2})/gi, (_m, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/\\u(-?\d+)\??/g, (_m, code) => {
+      const n = Number(code);
+      return String.fromCharCode(n < 0 ? n + 65536 : n);
+    })
+    .replace(/\\[a-z]+-?\d* ?/gi, '')
+    .replace(/[{}]/g, '')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+export async function parseDocxBytes(
+  bytes: ArrayBuffer | Uint8Array,
+  fileName: string
+): Promise<ParsedDocument> {
+  const baseTitle = deriveBaseTitle(fileName);
+  const zip = await JSZip.loadAsync(bytes);
+  validateEpubZipSafety(zip);
+
+  const docFile = findZipEntry(zip, 'word/document.xml');
+  if (!docFile) {
+    throw new Error(
+      'Archivo Word (.docx) inválido: no se encontró el contenido principal (word/document.xml).'
+    );
+  }
+
+  let metaTitle = baseTitle;
+  let metaAuthor = 'Autor desconocido';
+  const coreFile = findZipEntry(zip, 'docProps/core.xml');
+  if (coreFile) {
+    try {
+      const coreXml = await coreFile.async('text');
+      const titleMatch = coreXml.match(/<(?:dc:)?title\b[^>]*>([\s\S]*?)<\/(?:dc:)?title>/i);
+      const creatorMatch = coreXml.match(/<(?:dc:)?creator\b[^>]*>([\s\S]*?)<\/(?:dc:)?creator>/i);
+      if (titleMatch) {
+        const cleaned = decodeHtmlEntities(titleMatch[1].replace(/<[^>]+>/g, ''))
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 140);
+        if (cleaned) metaTitle = cleaned;
+      }
+      if (creatorMatch) {
+        const cleaned = decodeHtmlEntities(creatorMatch[1].replace(/<[^>]+>/g, ''))
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 100);
+        if (cleaned) metaAuthor = cleaned;
+      }
+    } catch {
+      // Optional metadata
+    }
+  }
+
+  const rawXml = await docFile.async('text');
+  // Ignore deleted tracked changes while keeping inserted text
+  const xml = rawXml.replace(/<w:del\b[\s\S]*?<\/w:del>/gi, '');
+
+  const chapters: Chapter[] = [];
+  let currentTitle = metaTitle;
+  let currentRawParas: string[] = [];
+
+  const flushChapter = () => {
+    const normalized = normalizeParagraphsForNarration(currentRawParas);
+    if (normalized.length === 0) return;
+    chapters.push({
+      id: `doc-ch-${chapters.length + 1}`,
+      title: currentTitle || `Sección ${chapters.length + 1}`,
+      paragraphs: normalized,
+    });
+    currentRawParas = [];
+  };
+
+  const pRegex = /<w:p\b[^>]*>([\s\S]*?)<\/w:p>/gi;
+  let pMatch: RegExpExecArray | null;
+  while ((pMatch = pRegex.exec(xml)) !== null) {
+    const pXml = pMatch[1];
+    const styleMatch = pXml.match(/<w:pStyle\b[^>]*\bw:val\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+    const styleVal = (styleMatch?.[1] ?? styleMatch?.[2] ?? '').toLowerCase();
+    const isHeading = /^(heading\s*[1-2]|title|subtitle|t[ií]tulo\s*[1-2]?|encabezado\s*[1-2])$/i.test(
+      styleVal
+    );
+
+    const textWithBreaks = pXml
+      .replace(/<w:br\b[^>]*\/?>/gi, '\n')
+      .replace(/<w:tab\b[^>]*\/?>/gi, ' ')
+      .replace(/<w:cr\b[^>]*\/?>/gi, '\n');
+
+    const parts: string[] = [];
+    const tRegex = /<w:t\b[^>]*>([\s\S]*?)<\/w:t>|(\n)/gi;
+    let tMatch: RegExpExecArray | null;
+    while ((tMatch = tRegex.exec(textWithBreaks)) !== null) {
+      if (tMatch[2]) {
+        parts.push('\n');
+      } else {
+        parts.push(decodeHtmlEntities(tMatch[1]));
+      }
+    }
+
+    const fullText = parts.join('').replace(/[ \t]+/g, ' ').replace(/\n+/g, ' ').trim();
+    if (!fullText || fullText.length < 2) continue;
+
+    if (isHeading && fullText.length <= 140) {
+      if (currentRawParas.length > 0) {
+        flushChapter();
+      }
+      currentTitle = fullText;
+      if (chapters.length >= 160) break;
+    } else {
+      currentRawParas.push(fullText);
+    }
+  }
+
+  flushChapter();
+
+  if (chapters.length === 0) {
+    throw new Error('No se encontró texto legible en este archivo Word (.docx).');
+  }
+
+  const limitedChapters = chapters.slice(0, 160);
+  const wordCount = countWordsInChapters(limitedChapters);
+
+  return {
+    title: metaTitle,
+    author: metaAuthor,
+    format: 'doc',
+    fileName,
+    chapters: limitedChapters,
+    durationMinutes: Math.max(1, Math.ceil(wordCount / 145)),
+    wordCount,
+  };
+}
+
+export function detectDocumentKind(file: File): 'pdf' | 'epub' | 'docx' | 'doc' | 'txt' | null {
   const lowerName = file.name.toLowerCase();
   const mime = (file.type || '').toLowerCase();
 
   if (lowerName.endsWith('.pdf') || mime === 'application/pdf') return 'pdf';
   if (lowerName.endsWith('.epub') || mime.includes('epub')) return 'epub';
+  if (
+    lowerName.endsWith('.docx') ||
+    mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+  ) {
+    return 'docx';
+  }
+  if (lowerName.endsWith('.doc') || mime === 'application/msword') return 'doc';
   if (lowerName.endsWith('.txt') || lowerName.endsWith('.md') || mime.startsWith('text/')) {
     return 'txt';
   }
@@ -441,7 +633,7 @@ export async function parseDocumentFile(file: File): Promise<ParsedDocument> {
   const kind = detectDocumentKind(file);
   if (!kind) {
     throw new Error(
-      'Formato no admitido. Selecciona un archivo EPUB sin DRM, PDF con texto, TXT o MD.'
+      'Formato no admitido. Selecciona un archivo PDF, EPUB sin DRM, Word (.doc/.docx), TXT o MD.'
     );
   }
   if (file.size > 40 * 1024 * 1024) {
@@ -451,6 +643,59 @@ export async function parseDocumentFile(file: File): Promise<ParsedDocument> {
   if (kind === 'epub') {
     const buffer = await file.arrayBuffer();
     return parseEpubBytes(buffer, file.name);
+  }
+
+  if (kind === 'docx') {
+    const buffer = await file.arrayBuffer();
+    return parseDocxBytes(buffer, file.name);
+  }
+
+  if (kind === 'doc') {
+    // Handle renamed .docx, HTML-saved-as-.doc, and RTF-saved-as-.doc directly;
+    // delegate legacy binary OLE2 .doc files to the server extractor.
+    const buffer = await file.arrayBuffer();
+    const headBytes = new Uint8Array(buffer.slice(0, 64));
+    if (headBytes.length >= 2 && headBytes[0] === 0x50 && headBytes[1] === 0x4b) {
+      return parseDocxBytes(buffer, file.name);
+    }
+    const headText = new TextDecoder('utf-8', { fatal: false }).decode(headBytes).trimStart().toLowerCase();
+    if (headText.startsWith('{\\rtf')) {
+      let rawRtf: string;
+      try {
+        rawRtf = new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+      } catch {
+        rawRtf = new TextDecoder('latin1').decode(buffer);
+      }
+      const fullText = stripRtfToText(rawRtf);
+      const parsed = parsePlainTextContent(fullText, file.name);
+      return { ...parsed, format: 'doc', author: 'Documento Word' };
+    }
+    if (headText.startsWith('<!doctype') || headText.startsWith('<html') || headText.startsWith('<meta')) {
+      const htmlText = new TextDecoder('utf-8', { fatal: false }).decode(buffer);
+      const htmlParsed = stripHtmlToParagraphs(htmlText);
+      const normalized = normalizeParagraphsForNarration(htmlParsed.paragraphs);
+      if (normalized.length > 0) {
+        const wordCount = countWordsInChapters([
+          { id: 'doc-1', title: htmlParsed.title || deriveBaseTitle(file.name), paragraphs: normalized },
+        ]);
+        return {
+          title: htmlParsed.title || deriveBaseTitle(file.name),
+          author: 'Documento Word',
+          format: 'doc',
+          fileName: file.name,
+          chapters: [
+            {
+              id: 'doc-1',
+              title: htmlParsed.title || deriveBaseTitle(file.name),
+              paragraphs: normalized,
+            },
+          ],
+          durationMinutes: Math.max(1, Math.ceil(wordCount / 145)),
+          wordCount,
+        };
+      }
+    }
+    throw new Error('SERVER_DOC_REQUIRED');
   }
 
   if (kind === 'txt') {

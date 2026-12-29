@@ -105,6 +105,9 @@ export function WishlistView({ items, onAdd, onRemove }: WishlistViewProps) {
             <option value="epub" className="bg-[#FAF8F4] dark:bg-[#1E1C19]">
               EPUB
             </option>
+            <option value="doc" className="bg-[#FAF8F4] dark:bg-[#1E1C19]">
+              Word
+            </option>
             <option value="txt" className="bg-[#FAF8F4] dark:bg-[#1E1C19]">
               Texto
             </option>

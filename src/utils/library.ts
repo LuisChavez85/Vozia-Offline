@@ -241,6 +241,8 @@ export function getFormatLabel(format: BookFormat): string {
       return 'PDF';
     case 'epub':
       return 'EPUB';
+    case 'doc':
+      return 'Word';
     case 'txt':
       return 'Texto';
   }
@@ -252,4 +254,43 @@ export function getRemainingMinutes(
 ): number {
   const clamped = Math.min(100, Math.max(0, percent));
   return Math.max(0, Math.round(durationMinutes * ((100 - clamped) / 100)));
+}
+
+export interface BookSearchResult {
+  chapterIndex: number;
+  paragraphIndex: number;
+  chapterTitle: string;
+  snippet: string;
+}
+
+export function searchInBook(
+  chapters: Chapter[],
+  rawQuery: string,
+  maxResults = 30
+): BookSearchResult[] {
+  const query = rawQuery.trim().toLowerCase();
+  if (query.length < 2) return [];
+
+  const results: BookSearchResult[] = [];
+  for (let c = 0; c < chapters.length; c++) {
+    const ch = chapters[c];
+    for (let p = 0; p < ch.paragraphs.length; p++) {
+      const text = ch.paragraphs[p];
+      const matchIdx = text.toLowerCase().indexOf(query);
+      if (matchIdx === -1) continue;
+
+      const start = Math.max(0, matchIdx - 38);
+      const end = Math.min(text.length, matchIdx + query.length + 62);
+      const prefix = start > 0 ? '…' : '';
+      const suffix = end < text.length ? '…' : '';
+      results.push({
+        chapterIndex: c,
+        paragraphIndex: p,
+        chapterTitle: ch.title,
+        snippet: `${prefix}${text.slice(start, end).trim()}${suffix}`,
+      });
+      if (results.length >= maxResults) return results;
+    }
+  }
+  return results;
 }

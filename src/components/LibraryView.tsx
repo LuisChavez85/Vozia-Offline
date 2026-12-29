@@ -41,6 +41,7 @@ const FORMAT_TABS: { id: BookFormat | 'all'; label: string }[] = [
   { id: 'audiobook', label: 'Audiolibros' },
   { id: 'pdf', label: 'PDF' },
   { id: 'epub', label: 'EPUB' },
+  { id: 'doc', label: 'Word' },
   { id: 'txt', label: 'Texto' },
 ];
 
@@ -200,6 +201,34 @@ export function LibraryView({
                   {g}
                 </option>
               ))}
+          </select>
+
+          <label htmlFor="status-select" className="sr-only">
+            Filtrar por estado de lectura
+          </label>
+          <select
+            id="status-select"
+            value={filters.status}
+            onChange={(e) =>
+              onFiltersChange({
+                ...filters,
+                status: e.target.value as LibraryFilters['status'],
+              })
+            }
+            className="px-3 py-2 text-xs font-medium bg-transparent border border-[#E4DDD2] dark:border-[#2F2B26] text-[#1C1917] dark:text-[#F1EDE5] outline-none"
+          >
+            <option value="all" className="bg-[#FAF8F4] dark:bg-[#1E1C19]">
+              Todos los estados
+            </option>
+            <option value="in_progress" className="bg-[#FAF8F4] dark:bg-[#1E1C19]">
+              En curso
+            </option>
+            <option value="finished" className="bg-[#FAF8F4] dark:bg-[#1E1C19]">
+              Terminados
+            </option>
+            <option value="unread" className="bg-[#FAF8F4] dark:bg-[#1E1C19]">
+              Sin empezar
+            </option>
           </select>
 
           <label htmlFor="sort-select" className="sr-only">

@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import {
   computeSentenceWindows,
   getActiveSentenceIndex,
-  getSentenceIndexFromCharIndex,
   splitIntoSentences,
 } from './readingHighlight';
 
@@ -35,11 +34,4 @@ test('getActiveSentenceIndex tracks progress ratio accurately', () => {
   assert.equal(getActiveSentenceIndex(windows, 0.2), 0);
   assert.equal(getActiveSentenceIndex(windows, 0.8), 1);
   assert.equal(getActiveSentenceIndex(windows, 1.0), 1);
-});
-
-test('getSentenceIndexFromCharIndex maps speechSynthesis charIndex to active sentence', () => {
-  const sentences = ['Primera frase.', 'Segunda frase más larga.'];
-  assert.equal(getSentenceIndexFromCharIndex(sentences, 3), 0);
-  assert.equal(getSentenceIndexFromCharIndex(sentences, 18), 1);
-  assert.equal(getSentenceIndexFromCharIndex(sentences, 999), 1);
 });
