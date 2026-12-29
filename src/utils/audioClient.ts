@@ -4,14 +4,20 @@ import { readJsonResponse } from './http';
 export const SILENT_WAV_DATA_URI =
   'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 
-export function base64ToBlobUrl(base64: string, mimeType: string): string {
+export function base64ToArrayBuffer(base64: string): ArrayBuffer {
   const binary = atob(base64);
   const len = binary.length;
   const bytes = new Uint8Array(len);
   for (let i = 0; i < len; i++) {
     bytes[i] = binary.charCodeAt(i);
   }
-  return URL.createObjectURL(new Blob([bytes], { type: mimeType || 'audio/wav' }));
+  return bytes.buffer;
+}
+
+export function base64ToBlobUrl(base64: string, mimeType: string): string {
+  return URL.createObjectURL(
+    new Blob([base64ToArrayBuffer(base64)], { type: mimeType || 'audio/wav' })
+  );
 }
 
 export interface FetchTtsParams {
@@ -22,36 +28,63 @@ export interface FetchTtsParams {
   signal?: AbortSignal;
 }
 
+export interface TtsAudioBufferResult {
+  arrayBuffer: ArrayBuffer;
+  mimeType: string;
+}
+
 /**
- * Fetches synthesized narration audio from `/api/tts`.
- * Requests binary `audio/wav` directly to eliminate JSON base64 overhead (+33%) on mobile.
- * Falls back transparently if a proxy/response returns JSON `{ audioBase64 }`.
+ * Fetches synthesized narration audio from `/api/tts` as a raw ArrayBuffer.
+ * Works cleanly with both HTMLAudioElement (Blob) and Web Audio API (`decodeAudioData`),
+ * eliminating base64 bloat (+33%) and proxy MIME quirks on mobile devices.
  */
-export async function fetchTtsAudioBlobUrl({
+export async function fetchTtsAudioBuffer({
   text,
   voice,
   style,
   language = 'es-ES',
   signal,
-}: FetchTtsParams): Promise<string> {
-  const res = await fetch('/api/tts', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'audio/wav, application/json',
-    },
-    body: JSON.stringify({ text, voice, style, language }),
-    signal,
-  });
+}: FetchTtsParams): Promise<TtsAudioBufferResult> {
+  let res: Response;
+  try {
+    res = await fetch('/api/tts', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'audio/wav, application/json',
+      },
+      body: JSON.stringify({ text, voice, style, language }),
+      signal,
+    });
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    throw new Error(
+      'No se pudo conectar con el servidor de voces. Verifica tu conexión a internet.'
+    );
+  }
 
   const contentType = (res.headers.get('content-type') || '').toLowerCase();
 
-  if (res.ok && contentType.startsWith('audio/')) {
-    const blob = await res.blob();
-    if (blob.size <= 44) {
+  if (res.ok && (contentType.startsWith('audio/') || contentType === 'application/octet-stream')) {
+    const arrayBuffer = await res.arrayBuffer();
+    if (arrayBuffer.byteLength <= 44) {
       throw new Error('El servicio de voz devolvió un clip vacío.');
     }
-    return URL.createObjectURL(blob);
+    return {
+      arrayBuffer,
+      mimeType: contentType.startsWith('audio/') ? contentType : 'audio/wav',
+    };
+  }
+
+  // Some mobile proxies rewrite or drop Content-Type; sniff RIFF/WAVE header directly
+  if (res.ok && !contentType.includes('application/json') && !contentType.includes('text/html')) {
+    const arrayBuffer = await res.arrayBuffer();
+    if (arrayBuffer.byteLength > 44) {
+      const head = new Uint8Array(arrayBuffer, 0, 4);
+      if (head[0] === 0x52 && head[1] === 0x49 && head[2] === 0x46 && head[3] === 0x46) {
+        return { arrayBuffer, mimeType: 'audio/wav' };
+      }
+    }
   }
 
   const data = await readJsonResponse<{
@@ -71,7 +104,18 @@ export async function fetchTtsAudioBlobUrl({
     throw err;
   }
 
-  return base64ToBlobUrl(data.audioBase64, data.mimeType || 'audio/wav');
+  return {
+    arrayBuffer: base64ToArrayBuffer(data.audioBase64),
+    mimeType: data.mimeType || 'audio/wav',
+  };
+}
+
+/**
+ * Compatibility helper returning a Blob URL for synthesized narration audio.
+ */
+export async function fetchTtsAudioBlobUrl(params: FetchTtsParams): Promise<string> {
+  const result = await fetchTtsAudioBuffer(params);
+  return URL.createObjectURL(new Blob([result.arrayBuffer], { type: result.mimeType }));
 }
 
 export function cacheBlobUrlWithLimit(

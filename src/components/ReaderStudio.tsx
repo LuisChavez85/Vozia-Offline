@@ -562,13 +562,11 @@ export function ReaderStudio({
                         : [];
 
                       return (
-                        <p
+                        <div
                           key={`${currentChapter.id}-${pIdx}`}
                           ref={isActivePara ? activeParaRef : null}
                           onClick={() => onSelectPosition(chapterIndex, pIdx, true)}
                           className={`relative px-4 -mx-4 py-3 mb-4 rounded-[4px] cursor-pointer transition-all duration-200 ${
-                            isFirst && settings.fontFamily === 'lora' ? 'drop-cap' : ''
-                          } ${
                             isActivePara
                               ? 'bg-[#1B4332]/[0.055] dark:bg-[#C8A878]/[0.09] ring-1 ring-[#1B4332]/20 dark:ring-[#C8A878]/25 text-[#1C1917] dark:text-[#F1EDE5]'
                               : 'text-[#1C1917]/86 dark:text-[#F1EDE5]/80 hover:bg-[#F3EFE8] dark:hover:bg-[#1E1C19]'
@@ -576,44 +574,50 @@ export function ReaderStudio({
                         >
                           {isActivePara ? (
                             <>
-                              {sentences.map((sentence, sIdx) => {
-                                const isActiveSentence =
-                                  (isPlaying || isLoadingAudio) &&
-                                  sIdx === activeSentenceIndex;
-                                const isPausedTarget =
-                                  !isPlaying &&
-                                  !isLoadingAudio &&
-                                  sIdx === activeSentenceIndex;
-                                const isPastSentence =
-                                  isPlaying && sIdx < activeSentenceIndex;
+                              <p
+                                className={
+                                  isFirst && settings.fontFamily === 'lora' ? 'drop-cap' : ''
+                                }
+                              >
+                                {sentences.map((sentence, sIdx) => {
+                                  const isActiveSentence =
+                                    (isPlaying || isLoadingAudio) &&
+                                    sIdx === activeSentenceIndex;
+                                  const isPausedTarget =
+                                    !isPlaying &&
+                                    !isLoadingAudio &&
+                                    sIdx === activeSentenceIndex;
+                                  const isPastSentence =
+                                    isPlaying && sIdx < activeSentenceIndex;
 
-                                return (
-                                  <span
-                                    key={`${pIdx}-${sIdx}`}
-                                    ref={isActiveSentence ? activeSentenceRef : null}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      const win = sentenceWindows[sIdx];
-                                      if (win) onSeekRatio(win.startRatio, true);
-                                    }}
-                                    title="Pulsa para escuchar desde esta frase"
-                                    className={`transition-colors duration-200 hover:bg-[#1B4332]/12 dark:hover:bg-[#C8A878]/20 ${
-                                      isActiveSentence
-                                        ? 'bg-[#1B4332]/20 dark:bg-[#C8A878]/32 text-[#12100E] dark:text-[#FFFDF8] rounded-[3px] px-0.5 py-[1px]'
-                                        : isPausedTarget
-                                          ? 'bg-[#1B4332]/[0.09] dark:bg-[#C8A878]/[0.14] rounded-[3px] px-0.5'
-                                          : isPastSentence
-                                            ? 'text-[#1C1917]/65 dark:text-[#F1EDE5]/60'
-                                            : ''
-                                    }`}
-                                  >
-                                    {sentence}
-                                    {sIdx < sentences.length - 1 ? ' ' : ''}
-                                  </span>
-                                );
-                              })}
+                                  return (
+                                    <span
+                                      key={`${pIdx}-${sIdx}`}
+                                      ref={isActiveSentence ? activeSentenceRef : null}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        const win = sentenceWindows[sIdx];
+                                        if (win) onSeekRatio(win.startRatio, true);
+                                      }}
+                                      title="Pulsa para escuchar desde esta frase"
+                                      className={`transition-colors duration-200 hover:bg-[#1B4332]/12 dark:hover:bg-[#C8A878]/20 ${
+                                        isActiveSentence
+                                          ? 'bg-[#1B4332]/20 dark:bg-[#C8A878]/32 text-[#12100E] dark:text-[#FFFDF8] rounded-[3px] px-0.5 py-[1px]'
+                                          : isPausedTarget
+                                            ? 'bg-[#1B4332]/[0.09] dark:bg-[#C8A878]/[0.14] rounded-[3px] px-0.5'
+                                            : isPastSentence
+                                              ? 'text-[#1C1917]/65 dark:text-[#F1EDE5]/60'
+                                              : ''
+                                      }`}
+                                    >
+                                      {sentence}
+                                      {sIdx < sentences.length - 1 ? ' ' : ''}
+                                    </span>
+                                  );
+                                })}
+                              </p>
 
-                              <span
+                              <div
                                 onClick={(e) => e.stopPropagation()}
                                 className="mt-2.5 flex items-center justify-between gap-2 text-[11px] font-sans tracking-[0.06em] uppercase text-[#1B4332] dark:text-[#C8A878]"
                               >
@@ -627,7 +631,7 @@ export function ReaderStudio({
                                 <span className="tabular-nums opacity-80">
                                   {Math.round(audioProgressRatio * 100)}%
                                 </span>
-                              </span>
+                              </div>
 
                               {(isPlaying || audioProgressRatio > 0) && (
                                 <div
@@ -650,9 +654,15 @@ export function ReaderStudio({
                               )}
                             </>
                           ) : (
-                            paragraph
+                            <p
+                              className={
+                                isFirst && settings.fontFamily === 'lora' ? 'drop-cap' : ''
+                              }
+                            >
+                              {paragraph}
+                            </p>
                           )}
-                        </p>
+                        </div>
                       );
                     })}
                   </div>

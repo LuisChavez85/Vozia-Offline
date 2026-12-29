@@ -25,12 +25,12 @@ import {
 } from './types';
 import {
   bindMediaSessionHandlers,
-  cacheBlobUrlWithLimit,
-  fetchTtsAudioBlobUrl,
-  SILENT_WAV_DATA_URI,
+  fetchTtsAudioBuffer,
   updateMediaSessionMetadata,
   updateMediaSessionPosition,
+  type TtsAudioBufferResult,
 } from './utils/audioClient';
+import { MobileAudioPlayer } from './utils/audioPlayer';
 import {
   calculateProgressPercent,
   getContinueListeningBooks,
@@ -100,10 +100,9 @@ export default function App() {
   const [sleepEndAtChapter, setSleepEndAtChapter] = useState(false);
   const [sleepTimerLabel, setSleepTimerLabel] = useState<string | null>(null);
 
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const audioUnlockedRef = useRef(false);
-  const audioCacheRef = useRef<Map<string, string>>(new Map());
-  const inFlightTtsRef = useRef<Map<string, Promise<string>>>(new Map());
+  const playerRef = useRef<MobileAudioPlayer | null>(null);
+  const audioCacheRef = useRef<Map<string, TtsAudioBufferResult>>(new Map());
+  const inFlightTtsRef = useRef<Map<string, Promise<TtsAudioBufferResult>>>(new Map());
   const abortRef = useRef<AbortController | null>(null);
   const playTokenRef = useRef(0);
   const pendingSeekRatioRef = useRef<number | null>(null);
@@ -162,54 +161,38 @@ export default function App() {
   useEffect(() => saveReaderSettings(settings), [settings]);
   useEffect(() => saveProfileMode(filters.profile), [filters.profile]);
 
-  // Sync playbackRate on active HTMLAudioElement
+  // Sync playbackRate on active player
   useEffect(() => {
-    if (audioRef.current) {
-      audioRef.current.playbackRate = settings.playbackRate;
-    }
+    playerRef.current?.setPlaybackRate(settings.playbackRate);
   }, [settings.playbackRate]);
 
-  // Clean up object URLs on unmount
+  // Clean up audio player & buffer cache on unmount
   useEffect(() => {
     return () => {
-      audioCacheRef.current.forEach((url) => URL.revokeObjectURL(url));
+      playerRef.current?.dispose();
+      playerRef.current = null;
       audioCacheRef.current.clear();
     };
+  }, []);
+
+  const getPlayer = useCallback(() => {
+    if (!playerRef.current) {
+      playerRef.current = new MobileAudioPlayer();
+    }
+    return playerRef.current;
   }, []);
 
   const stopAudioOutput = useCallback(() => {
     playTokenRef.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current.onended = null;
-      audioRef.current.onerror = null;
-      audioRef.current.ontimeupdate = null;
-    }
+    playerRef.current?.stop();
     setIsLoadingAudio(false);
   }, []);
 
   const unlockAudioElement = useCallback(() => {
-    if (!audioRef.current) {
-      audioRef.current = new Audio();
-      audioRef.current.preload = 'auto';
-    }
-    if (audioUnlockedRef.current) return;
-    const el = audioRef.current;
-    el.src = SILENT_WAV_DATA_URI;
-    el.muted = true;
-    void el
-      .play()
-      .then(() => {
-        el.pause();
-        el.muted = false;
-        audioUnlockedRef.current = true;
-      })
-      .catch(() => {
-        el.muted = false;
-      });
-  }, []);
+    getPlayer().unlock();
+  }, [getPlayer]);
 
   const updateProgress = useCallback(
     (book: BookItem, nextCh: number, nextP: number) => {
@@ -258,17 +241,21 @@ export default function App() {
     []
   );
 
-  const fetchTtsUrl = useCallback(
+  const fetchTtsPayload = useCallback(
     async (
       text: string,
       voice: string,
       style: string,
       language: string,
       signal?: AbortSignal
-    ): Promise<string> => {
+    ): Promise<TtsAudioBufferResult> => {
       const key = `local|${voice}|${style}|${language}|${text}`;
       const cached = audioCacheRef.current.get(key);
-      if (cached) return cached;
+      if (cached) {
+        audioCacheRef.current.delete(key);
+        audioCacheRef.current.set(key, cached);
+        return cached;
+      }
 
       const existing = inFlightTtsRef.current.get(key);
       if (existing) return existing;
@@ -281,15 +268,21 @@ export default function App() {
 
       const promise = (async () => {
         try {
-          const url = await fetchTtsAudioBlobUrl({
+          const payload = await fetchTtsAudioBuffer({
             text,
             voice,
             style,
             language,
             signal: timeoutController.signal,
           });
-          cacheBlobUrlWithLimit(audioCacheRef.current, key, url, 60);
-          return url;
+          const cache = audioCacheRef.current;
+          while (cache.size >= 40) {
+            const oldestKey = cache.keys().next().value;
+            if (!oldestKey) break;
+            cache.delete(oldestKey);
+          }
+          cache.set(key, payload);
+          return payload;
         } catch (err) {
           if (timeoutController.signal.aborted && !signal?.aborted) {
             const timeoutErr = new Error(
@@ -352,16 +345,15 @@ export default function App() {
         void playPosition(book, nextPos.ch, nextPos.p, currentSettings);
       };
 
-      // Unlock HTMLAudioElement synchronously inside user gesture for mobile autoplay
+      // Synchronously unlock both AudioContext & HTMLAudioElement inside user gesture
       unlockAudioElement();
 
-      // Unlimited local Piper neural TTS
       setIsLoadingAudio(true);
       const controller = new AbortController();
       abortRef.current = controller;
 
       try {
-        const url = await fetchTtsUrl(
+        const payload = await fetchTtsPayload(
           text,
           currentSettings.voiceId,
           currentSettings.narrationStyle,
@@ -370,34 +362,24 @@ export default function App() {
         );
         if (token !== playTokenRef.current) return;
 
-        if (!audioRef.current) {
-          audioRef.current = new Audio();
-        }
-        const audio = audioRef.current;
-        audio.muted = false;
-        audio.src = url;
-        audio.playbackRate = currentSettings.playbackRate;
-        audio.ontimeupdate = () => {
-          if (token !== playTokenRef.current || !audio.duration || !Number.isFinite(audio.duration)) {
-            return;
-          }
-          const ratio = Math.max(0, Math.min(1, audio.currentTime / audio.duration));
-          setAudioProgressRatio(ratio);
-          setActiveSentenceIndex(getActiveSentenceIndex(sentenceWindows, ratio));
-          updateMediaSessionPosition(audio.duration, audio.currentTime, audio.playbackRate);
-        };
-        audio.onended = handleAdvance;
-        audio.onerror = () => {
-          if (token !== playTokenRef.current) return;
-          setIsPlaying(false);
-          setIsLoadingAudio(false);
-          setAudioError('No se pudo reproducir el fragmento de audio.');
-        };
         setIsLoadingAudio(false);
-        await audio.play();
-        if (initialRatio > 0 && audio.duration && Number.isFinite(audio.duration)) {
-          audio.currentTime = Math.max(0, Math.min(audio.duration - 0.05, initialRatio * audio.duration));
-        }
+        await getPlayer().play(payload, {
+          playbackRate: currentSettings.playbackRate,
+          startRatio: initialRatio,
+          onProgress: (ratio, currentTime, duration) => {
+            if (token !== playTokenRef.current) return;
+            setAudioProgressRatio(ratio);
+            setActiveSentenceIndex(getActiveSentenceIndex(sentenceWindows, ratio));
+            updateMediaSessionPosition(duration, currentTime, currentSettings.playbackRate);
+          },
+          onEnded: handleAdvance,
+          onError: (msg) => {
+            if (token !== playTokenRef.current) return;
+            setIsPlaying(false);
+            setIsLoadingAudio(false);
+            setAudioError(msg);
+          },
+        });
 
         // Gapless prefetch only after current paragraph has started playing
         if (token === playTokenRef.current) {
@@ -405,7 +387,7 @@ export default function App() {
           if (nextPos) {
             const nextText = book.chapters[nextPos.ch]?.paragraphs[nextPos.p]?.trim();
             if (nextText) {
-              void fetchTtsUrl(
+              void fetchTtsPayload(
                 nextText,
                 currentSettings.voiceId,
                 currentSettings.narrationStyle,
@@ -428,8 +410,9 @@ export default function App() {
       }
     },
     [
-      fetchTtsUrl,
+      fetchTtsPayload,
       getNextPosition,
+      getPlayer,
       sleepEndAtChapter,
       stopAudioOutput,
       unlockAudioElement,
@@ -528,10 +511,7 @@ export default function App() {
       const windows = computeSentenceWindows(splitIntoSentences(text));
       setAudioProgressRatio(ratio);
       setActiveSentenceIndex(getActiveSentenceIndex(windows, ratio));
-      const audio = audioRef.current;
-      if (isPlayingRef.current && audio && audio.duration && Number.isFinite(audio.duration)) {
-        audio.currentTime = ratio * audio.duration;
-        updateMediaSessionPosition(audio.duration, audio.currentTime, audio.playbackRate);
+      if (isPlayingRef.current && playerRef.current?.seekRatio(ratio)) {
         return;
       }
       if (startIfPaused) {

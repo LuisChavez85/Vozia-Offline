@@ -149,7 +149,9 @@ function sendTtsPayload(
   if (wantsBinary) {
     res.setHeader('Content-Type', payload.mimeType || 'audio/wav');
     res.setHeader('Content-Length', String(payload.wavBuffer.length));
-    res.setHeader('Cache-Control', 'private, max-age=86400');
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, max-age=86400, no-transform');
     res.status(200).send(payload.wavBuffer);
     return;
   }

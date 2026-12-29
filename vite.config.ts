@@ -51,11 +51,17 @@ export default defineConfig(() => {
           globPatterns: ['**/*.{js,css,html,ico,svg,woff,woff2}'],
           globIgnores: ['**/assets/aistudio/**', '**/src/assets/**'],
           navigateFallback: '/index.html',
-          navigateFallbackDenylist: [/^\/api\//],
+          navigateFallbackDenylist: [/^\/api\//, /^\/manifest\.webmanifest$/],
           runtimeCaching: [
             {
-              urlPattern: /^\/api\/.*/i,
+              urlPattern: ({ url }) => url.pathname.startsWith('/api/'),
               handler: 'NetworkOnly',
+              method: 'POST',
+            },
+            {
+              urlPattern: ({ url }) => url.pathname.startsWith('/api/'),
+              handler: 'NetworkOnly',
+              method: 'GET',
             },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,

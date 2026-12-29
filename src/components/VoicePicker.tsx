@@ -7,9 +7,10 @@ import {
   type VoiceOption,
 } from '../types';
 import {
-  fetchTtsAudioBlobUrl,
-  SILENT_WAV_DATA_URI,
+  fetchTtsAudioBuffer,
+  type TtsAudioBufferResult,
 } from '../utils/audioClient';
+import { MobileAudioPlayer } from '../utils/audioPlayer';
 
 const VOICE_SAMPLES: Record<VoiceId, string> = {
   Kore: '¡Qué alegría leer contigo! Soy Clara, de México, con una voz cálida y expresiva.',
@@ -38,8 +39,8 @@ const ACCENT_FILTERS = ['Todas', 'México', 'Colombia', 'Argentina', 'España'] 
 type AccentFilter = (typeof ACCENT_FILTERS)[number];
 
 // Shared in-memory preview audio cache so re-testing any voice is instant
-const previewUrlCache = new Map<string, string>();
-const previewInFlight = new Map<string, Promise<string>>();
+const previewBufferCache = new Map<string, TtsAudioBufferResult>();
+const previewInFlight = new Map<string, Promise<TtsAudioBufferResult>>();
 
 interface VoicePickerProps {
   selectedVoice: VoiceId;
@@ -61,48 +62,32 @@ export function VoicePicker({
   const [error, setError] = useState('');
   const [accentFilter, setAccentFilter] = useState<AccentFilter>('Todas');
 
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const audioUnlockedRef = useRef(false);
+  const playerRef = useRef<MobileAudioPlayer | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+
+  const getPlayer = () => {
+    if (!playerRef.current) {
+      playerRef.current = new MobileAudioPlayer();
+    }
+    return playerRef.current;
+  };
 
   const stopPreview = () => {
     abortRef.current?.abort();
     abortRef.current = null;
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current.onended = null;
-      audioRef.current.onerror = null;
-    }
+    playerRef.current?.stop();
     setPreviewingId(null);
     setLoadingId(null);
   };
 
   useEffect(() => {
     return () => {
-      stopPreview();
+      abortRef.current?.abort();
+      abortRef.current = null;
+      playerRef.current?.dispose();
+      playerRef.current = null;
     };
   }, []);
-
-  const unlockAudio = () => {
-    if (!audioRef.current) {
-      audioRef.current = new Audio();
-      audioRef.current.preload = 'auto';
-    }
-    if (audioUnlockedRef.current) return;
-    const el = audioRef.current;
-    el.src = SILENT_WAV_DATA_URI;
-    el.muted = true;
-    void el
-      .play()
-      .then(() => {
-        el.pause();
-        el.muted = false;
-        audioUnlockedRef.current = true;
-      })
-      .catch(() => {
-        el.muted = false;
-      });
-  };
 
   const handlePreview = async (voice: VoiceOption) => {
     setError('');
@@ -114,24 +99,22 @@ export function VoicePicker({
     onBeforePreview?.();
     stopPreview();
 
-    const sampleText = VOICE_SAMPLES[voice.id];
-    unlockAudio();
+    const player = getPlayer();
+    // Unlock both Web Audio API & HTMLAudioElement synchronously inside the user tap
+    player.unlock();
 
+    const sampleText = VOICE_SAMPLES[voice.id];
     const cacheKey = `local|${voice.id}|${narrationStyle}`;
-    const cachedUrl = previewUrlCache.get(cacheKey);
-    if (cachedUrl) {
-      if (!audioRef.current) audioRef.current = new Audio();
-      audioRef.current.muted = false;
-      audioRef.current.src = cachedUrl;
-      audioRef.current.onended = () => setPreviewingId(null);
-      audioRef.current.onerror = () => {
-        setPreviewingId(null);
-        setError('No se pudo reproducir la muestra de voz.');
-      };
+    const cached = previewBufferCache.get(cacheKey);
+    if (cached) {
       setPreviewingId(voice.id);
-      await audioRef.current.play().catch(() => {
-        setPreviewingId(null);
-        setError('Pulsa de nuevo para reproducir la muestra.');
+      await player.play(cached, {
+        preferWebAudio: true,
+        onEnded: () => setPreviewingId(null),
+        onError: (msg) => {
+          setPreviewingId(null);
+          setError(msg);
+        },
       });
       return;
     }
@@ -145,34 +128,33 @@ export function VoicePicker({
       let pending = previewInFlight.get(cacheKey);
       if (!pending) {
         pending = (async () => {
-          const url = await fetchTtsAudioBlobUrl({
+          const payload = await fetchTtsAudioBuffer({
             text: sampleText,
             voice: voice.id,
             style: narrationStyle,
             language: 'es-ES',
             signal: controller.signal,
           });
-          previewUrlCache.set(cacheKey, url);
-          return url;
+          previewBufferCache.set(cacheKey, payload);
+          return payload;
         })().finally(() => {
           previewInFlight.delete(cacheKey);
         });
         previewInFlight.set(cacheKey, pending);
       }
 
-      const url = await pending;
+      const payload = await pending;
       if (controller.signal.aborted) return;
-      if (!audioRef.current) audioRef.current = new Audio();
-      audioRef.current.muted = false;
-      audioRef.current.src = url;
-      audioRef.current.onended = () => setPreviewingId(null);
-      audioRef.current.onerror = () => {
-        setPreviewingId(null);
-        setError('No se pudo reproducir la muestra de voz.');
-      };
       setLoadingId(null);
       setPreviewingId(voice.id);
-      await audioRef.current.play();
+      await player.play(payload, {
+        preferWebAudio: true,
+        onEnded: () => setPreviewingId(null),
+        onError: (msg) => {
+          setPreviewingId(null);
+          setError(msg);
+        },
+      });
     } catch (err) {
       const msg =
         controller.signal.aborted
