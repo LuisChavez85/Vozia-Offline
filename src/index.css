@@ -1,0 +1,112 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Cormorant Garamond", Georgia, serif;
+  --font-book: "Lora", Georgia, serif;
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+
+  --color-paper: #FAF8F4;
+  --color-paper-soft: #F3EFE8;
+  --color-paper-line: #E4DDD2;
+  --color-ink: #1C1917;
+  --color-ink-muted: #665F57;
+  --color-accent: #1B4332;
+  --color-accent-hover: #143326;
+  --color-bronze: #8A5A2B;
+
+  --color-night: #141311;
+  --color-night-soft: #1E1C19;
+  --color-night-line: #2F2B26;
+  --color-parchment: #F1EDE5;
+  --color-parchment-muted: #9E978C;
+  --color-brass: #C8A878;
+}
+
+@layer base {
+  html {
+    background-color: var(--color-paper);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    scroll-behavior: smooth;
+  }
+
+  html.dark {
+    background-color: var(--color-night);
+    color: var(--color-parchment);
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    overflow-x: hidden;
+  }
+
+  button:not(:disabled),
+  a[href] {
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    outline: 2px solid #1B4332;
+    outline-offset: 2px;
+  }
+
+  .dark :focus-visible {
+    outline-color: #C8A878;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-book {
+  font-family: var(--font-book);
+}
+
+.drop-cap::first-letter {
+  font-family: var(--font-display);
+  float: left;
+  font-size: 3.45rem;
+  line-height: 0.78;
+  padding-right: 0.2rem;
+  padding-top: 0.14rem;
+  font-weight: 600;
+  color: #1B4332;
+}
+
+.dark .drop-cap::first-letter {
+  color: #C8A878;
+}
+
+.cover-spine-shadow {
+  box-shadow:
+    inset 4px 0 10px -2px rgba(0, 0, 0, 0.22),
+    inset -1px 0 2px rgba(255, 255, 255, 0.14),
+    0 12px 28px -12px rgba(28, 25, 23, 0.22);
+}
+
+.dark .cover-spine-shadow {
+  box-shadow:
+    inset 4px 0 10px -2px rgba(0, 0, 0, 0.45),
+    inset -1px 0 2px rgba(255, 255, 255, 0.08),
+    0 14px 32px -12px rgba(0, 0, 0, 0.65);
+}
+
+.text-balance {
+  text-wrap: balance;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

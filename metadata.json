@@ -1,0 +1,6 @@
+{
+  "name": "Folio",
+  "description": "Biblioteca editorial de audiolibros, PDF y ebooks con lectura sincronizada y narración realista en español.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
